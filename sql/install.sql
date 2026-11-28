@@ -235,7 +235,7 @@ CREATE TABLE IF NOT EXISTS ezlogs.tx_marks (
 -- Constants
 -- ---------------------------------------------------------------------------------------
 
-CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.6.0' $$;
+CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.6.1' $$;
 
 -- Where data goes. A constant, never a setting: nothing inside the database can point the
 -- capture at another host.
@@ -2496,7 +2496,45 @@ CREATE OR REPLACE FUNCTION ezlogs.uninstall() RETURNS text
 AS $$
 DECLARE
   r record;
+  found text[];
+  theirs text;
 BEGIN
+  -- Never a cascade into the app's own objects: if anything outside ezlogs depends on it (a view over
+  -- ezlogs.outbox, a default or a trigger calling an ezlogs function), remove nothing and name it.
+  -- Checked before any step, so a refusal leaves EZLogs whole.
+  SELECT array_agg(name ORDER BY name) INTO found
+    FROM (
+  SELECT DISTINCT CASE WHEN d.classid = 'pg_rewrite'::regclass   -- a view, by its name
+                       THEN (SELECT CASE WHEN rulename = '_RETURN' THEN pg_describe_object('pg_class'::regclass, ev_class, 0)
+                                         ELSE pg_describe_object(d.classid, d.objid, d.objsubid) END FROM pg_rewrite WHERE oid = d.objid)
+                       ELSE pg_describe_object(d.classid, d.objid, d.objsubid) END AS name
+    FROM pg_depend d
+   WHERE d.deptype IN ('n', 'a')
+     AND ((d.refclassid = 'pg_namespace'::regclass AND d.refobjid = 'ezlogs'::regnamespace)   -- an extension, a publication of the schema
+       OR (d.refclassid = 'pg_class'::regclass AND d.refobjid IN (SELECT oid FROM pg_class WHERE relnamespace = 'ezlogs'::regnamespace))
+       OR (d.refclassid = 'pg_proc'::regclass AND d.refobjid IN (SELECT oid FROM pg_proc WHERE pronamespace = 'ezlogs'::regnamespace))
+       OR (d.refclassid = 'pg_type'::regclass AND d.refobjid IN (SELECT oid FROM pg_type WHERE typnamespace = 'ezlogs'::regnamespace)))
+     -- The dependent object's schema: by its table for a rule, default, constraint, policy or trigger
+     -- (pg_identify_object gives none for a default); ours are the ezlogs_* triggers on the app's tables.
+     AND COALESCE(CASE d.classid
+           WHEN 'pg_class'::regclass THEN (SELECT relnamespace FROM pg_class WHERE oid = d.objid)
+           WHEN 'pg_proc'::regclass THEN (SELECT pronamespace FROM pg_proc WHERE oid = d.objid)
+           WHEN 'pg_type'::regclass THEN (SELECT typnamespace FROM pg_type WHERE oid = d.objid)
+           WHEN 'pg_rewrite'::regclass THEN (SELECT c.relnamespace FROM pg_rewrite w JOIN pg_class c ON c.oid = w.ev_class WHERE w.oid = d.objid)
+           WHEN 'pg_attrdef'::regclass THEN (SELECT c.relnamespace FROM pg_attrdef a JOIN pg_class c ON c.oid = a.adrelid WHERE a.oid = d.objid)
+           WHEN 'pg_constraint'::regclass THEN (SELECT c.relnamespace FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid WHERE k.oid = d.objid)
+           WHEN 'pg_policy'::regclass THEN (SELECT c.relnamespace FROM pg_policy y JOIN pg_class c ON c.oid = y.polrelid WHERE y.oid = d.objid)
+           WHEN 'pg_trigger'::regclass THEN (SELECT CASE WHEN t.tgname LIKE 'ezlogs\_capture%' THEN 'ezlogs'::regnamespace ELSE c.relnamespace END
+                                               FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE t.oid = d.objid)
+           WHEN 'pg_event_trigger'::regclass THEN (SELECT CASE WHEN evtname = 'ezlogs_track_tables' THEN 'ezlogs'::regnamespace END FROM pg_event_trigger WHERE oid = d.objid)
+         END, 0) <> 'ezlogs'::regnamespace
+    ) listed;
+  IF found IS NOT NULL THEN
+    theirs := array_to_string(found[1:20], ', ')
+              || CASE WHEN cardinality(found) > 20 THEN format(' and %s more', cardinality(found) - 20) ELSE '' END;
+    RAISE EXCEPTION '[ezlogs] nothing was removed: your own objects depend on EZLogs (%). Drop or change them first, then run select ezlogs.uninstall(); again.', theirs;
+  END IF;
+
   -- The job's run history first: that delete reads the whole table, before any app table is locked.
   BEGIN
     DELETE FROM cron.job_run_details WHERE jobid IN (SELECT jobid FROM cron.job WHERE jobname = 'ezlogs-flush');

@@ -17,6 +17,13 @@ npx supabase status >/dev/null 2>&1 || npx supabase start -x studio,imgproxy,inb
 eval "$(npx supabase status -o env 2>/dev/null | grep -E '^(DB_URL|API_URL|PUBLISHABLE_KEY|SECRET_KEY)=')"
 export API_URL PUBLISHABLE_KEY SECRET_KEY
 DB="$DB_URL"
+# Only this project's own stack (its own ports, 5532x): another project's stack is someone's dev data,
+# and this script drops tables. The DB_URL port must be the one Docker publishes for our container.
+OWN_PORT="$(docker port supabase_db_ezlogs-supabase-test 5432/tcp 2>/dev/null | head -1 | sed 's/.*://')"
+case "$DB_URL" in
+  *"127.0.0.1:${OWN_PORT:-none}/"*) ;;
+  *) echo "refusing: DB_URL is not the ezlogs-supabase-test stack (port ${OWN_PORT:-not running})" >&2; exit 1 ;;
+esac
 q() { psql "$DB" -X -At -v ON_ERROR_STOP=1 -c "$1"; }
 
 # The receiver runs in Supabase's own Docker network, as EZLogs would sit on the internet:
@@ -237,7 +244,7 @@ expect "an upload names the file and its owner" "
 o=[r for r in rows if r['schema']=='storage' and r['op']=='INSERT'][0]['new']
 assert o['bucket_id']=='files' and o['name'].startswith('$USER_ID/brief-') and o['owner_id']=='$USER_ID' and o['mimetype']=='text/plain', o"
 expect "every post names the install and the version" "
-assert all(p['version']=='1.6.0' and p['install_id'] and p['supabase_url']=='https://local-test.supabase.co' for p in posts)"
+assert all(p['version']=='1.6.1' and p['install_id'] and p['supabase_url']=='https://local-test.supabase.co' for p in posts)"
 check "the key travels only in the Authorization header" python3 -I -c "
 import json
 for l in open('$LOG'):
@@ -826,8 +833,11 @@ q "update public.contacts16 set phone = '0700 000 000' where name like 'C%'" >/d
 q "delete from public.contacts16 where name = 'Ana'" >/dev/null
 wait_until "[ \"\$(outbox)\" = 0 ]" 30
 expect "no phone, address or other personal value was sent" "
-sent = json.dumps([r for r in rows if r['table'] in ('contacts16', 'phone_numbers')])
-assert not any(s in sent for s in ('0721', '0722', '0733', '0700', 'Main 4', '\"07')), sent"
+sent = [r for r in rows if r['table'] in ('contacts16', 'phone_numbers')]
+# Everything but the row's own numbers (id, txid, the two timestamps): their digits can hold '0733' by chance.
+data = json.dumps([{k: v for k, v in r.items() if k not in ('id', 'txid', 'captured_at', 'tx_started_at')} for r in sent])
+hits = [s for s in ('0721', '0722', '0733', '0700', 'Main 4', '\"07') if s in data]
+assert not hits, (hits, data)"
 expect "a new row keeps its email, booleans and other columns; its personal values are masked" "
 i=[r for r in rows if r['table']=='contacts16' and r['op']=='INSERT' and r['new'] and r['new'].get('name')=='Ana'][0]['new']
 assert i['phone']=='[redacted]' and i['street_address']=='[redacted]' and i['email']=='ana@x.io' and i['phone_verified'] is False and i['city']=='Cluj', i
@@ -851,8 +861,8 @@ check "name_records refuses a personal column" bash -c "psql '$DB' -X -At -c \"s
 check "the raw values stay in this database's outbox only until sent (nothing waits)" test "$(outbox)" = 0
 
 echo "== status and uninstall"
-check "connect says which version is running" bash -c "psql '$DB' -X -At -c \"select ezlogs.connect('$KEY')\" | grep -q '^Connected (EZLogs 1.6.0)\. Now recording changes to '"
-check "status reports the connection" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='1.6.0' and s['waiting_rows']==0 and s['dropped_total']>=1, s" "$(q 'select ezlogs.status()')"
+check "connect says which version is running" bash -c "psql '$DB' -X -At -c \"select ezlogs.connect('$KEY')\" | grep -q '^Connected (EZLogs 1.6.1)\. Now recording changes to '"
+check "status reports the connection" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='1.6.1' and s['waiting_rows']==0 and s['dropped_total']>=1, s" "$(q 'select ezlogs.status()')"
 check "the table created before connect is tracked since" test "$(tracked public.pre_connect)" = 1
 echo "== 1.5.5: Security Advisor, credential names, a busy table"
 check "every ezlogs function pins its search_path (Advisor lint function_search_path_mutable)" test "$(q "select count(*) from pg_proc where pronamespace = 'ezlogs'::regnamespace and not exists (select 1 from unnest(coalesce(proconfig, '{}')) c where c like 'search_path=%')")" = 0
@@ -862,6 +872,17 @@ psql "$DB" -X -q -c "begin; lock table public.items in access exclusive mode; se
 HOLDER=$!; sleep 1
 check "uninstall waits at most 2 s for a busy table and removes nothing" bash -c "out=\$(psql '$DB' -X -At -c 'select ezlogs.uninstall()' 2>&1); echo \"\$out\" | grep -q 'busy right now, so nothing was removed' && test \"\$(psql '$DB' -X -At -c \"select count(*) from pg_namespace where nspname='ezlogs'\")\" = 1"
 wait "$HOLDER"
+# The app's own object over an ezlogs table: uninstall names it and removes nothing (never a cascade).
+q "create view public.my_outbox_view as select count(*) as n from ezlogs.outbox" >/dev/null
+check "uninstall never cascades into the app's own objects: it names them and removes nothing" bash -c "out=\$(psql '$DB' -X -At -c 'select ezlogs.uninstall()' 2>&1); echo \"\$out\" | grep -q 'nothing was removed: your own objects depend on EZLogs (view public.my_outbox_view)' && test \"\$(psql '$DB' -X -At -c \"select count(*) from pg_namespace where nspname='ezlogs'\")\" = 1 && test \"\$(psql '$DB' -X -At -c \"select count(*) from pg_trigger where tgname like 'ezlogs_capture%'\")\" -gt 0 && psql '$DB' -X -At -c 'select n from public.my_outbox_view' >/dev/null"
+q "drop view public.my_outbox_view" >/dev/null
+# A default calling an ezlogs function, and an extension put in the ezlogs schema: named, nothing removed.
+q "create table public.my_defaults (id int, v text default ezlogs.version())" >/dev/null
+check "a default of the app's calling an ezlogs function blocks the uninstall too" bash -c "psql '$DB' -X -At -c 'select ezlogs.uninstall()' 2>&1 | grep -q 'default value for column v of table public.my_defaults'"
+q "drop table public.my_defaults" >/dev/null
+q "create extension if not exists tablefunc schema ezlogs" >/dev/null
+check "an extension installed in the ezlogs schema is named, never dropped with it" bash -c "psql '$DB' -X -At -c 'select ezlogs.uninstall()' 2>&1 | grep -q 'extension tablefunc' && test \"\$(psql '$DB' -X -At -c \"select count(*) from pg_extension where extname='tablefunc'\")\" = 1"
+q "drop extension tablefunc" >/dev/null
 check "uninstall" q "select ezlogs.uninstall()"
 check "no triggers, no schema, no key, no job are left" test "$(q "select (select count(*) from pg_trigger where tgname like 'ezlogs\_capture%') + (select count(*) from pg_namespace where nspname='ezlogs') + (select count(*) from vault.secrets where name='ezlogs_ingest_key') + (select count(*) from cron.job where jobname='ezlogs-flush') + (select count(*) from pg_event_trigger where evtname='ezlogs_track_tables')")" = 0
 check "the app still writes after uninstall" q "insert into public.items(name) values ('after-uninstall')"

@@ -16,6 +16,13 @@ WORK="$(mktemp -d "$HOME/.ezlogs-supabase-load.XXXXXX")"
 npx supabase status >/dev/null 2>&1 || npx supabase start -x studio,imgproxy,inbucket,edge-runtime,logflare,vector,supavisor >/dev/null
 eval "$(npx supabase status -o env 2>/dev/null | grep -E '^DB_URL=')"
 DB="$DB_URL"
+# Only this project's own stack (its own ports, 5532x): another project's stack is someone's dev data,
+# and this script drops tables. The DB_URL port must be the one Docker publishes for our container.
+OWN_PORT="$(docker port supabase_db_ezlogs-supabase-test 5432/tcp 2>/dev/null | head -1 | sed 's/.*://')"
+case "$DB_URL" in
+  *"127.0.0.1:${OWN_PORT:-none}/"*) ;;
+  *) echo "refusing: DB_URL is not the ezlogs-supabase-test stack (port ${OWN_PORT:-not running})" >&2; exit 1 ;;
+esac
 q() { psql "$DB" -X -At -v ON_ERROR_STOP=1 -c "$1"; }
 ms() { local t0; t0=$(python3 -c 'import time;print(time.time())'); psql "$DB" -X -q -v ON_ERROR_STOP=1 -c "$1" >/dev/null || return 1; python3 -c "import time;print(int((time.time()-$t0)*1000))"; }
 

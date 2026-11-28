@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.6.1
+
+- **Uninstalling never removes your own objects.** `ezlogs.uninstall()` used to end with
+  `DROP SCHEMA ezlogs CASCADE`, which also dropped anything of yours built on EZLogs (a view over
+  `ezlogs.outbox`, a trigger or a default calling an `ezlogs` function). It now checks first: if
+  anything outside the `ezlogs` schema depends on it, nothing is removed and the error names each
+  object ("view public.my_outbox_view"), so you can drop or change it and run the uninstall again.
+  Also checked: an extension or a publication you put in the `ezlogs` schema. Only EZLogs's own
+  capture triggers and its table-tracking event trigger are treated as ours; the message lists at
+  most 20 objects. Installs with nothing of yours on top uninstall exactly as before.
+
 ## 1.6.0
 
 - **Phone numbers, addresses, birth dates, IP addresses and identity-document numbers never leave
