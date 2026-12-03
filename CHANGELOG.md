@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.2
+
+- **The connect message counts tables in plain English:** "Now recording changes to 1 table" (was
+  "1 tables"). Nothing else changes.
+
 ## 1.6.1
 
 - **Uninstalling never removes your own objects.** `ezlogs.uninstall()` used to end with

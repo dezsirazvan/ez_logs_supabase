@@ -235,7 +235,7 @@ CREATE TABLE IF NOT EXISTS ezlogs.tx_marks (
 -- Constants
 -- ---------------------------------------------------------------------------------------
 
-CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.6.1' $$;
+CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.6.2' $$;
 
 -- Where data goes. A constant, never a setting: nothing inside the database can point the
 -- capture at another host.
@@ -2441,12 +2441,12 @@ BEGIN
            timeout_milliseconds := 10000)
    WHERE one;
 
-  RETURN format('Connected (EZLogs %s). Now recording changes to %s tables, sign-ups, sign-ins and files.',
-                ezlogs.version(),
-                (SELECT count(*) FROM pg_class c
-                  WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p') AND NOT c.relispartition
-                    AND NOT ezlogs.skipped(c.relname)
-                    AND NOT EXISTS (SELECT 1 FROM ezlogs.excluded e WHERE e.table_oid = c.oid)));
+  RETURN (SELECT format('Connected (EZLogs %s). Now recording changes to %s %s, sign-ups, sign-ins and files.',
+                        ezlogs.version(), n, CASE WHEN n = 1 THEN 'table' ELSE 'tables' END)
+            FROM (SELECT count(*) AS n FROM pg_class c
+                   WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+                     AND NOT ezlogs.skipped(c.relname)
+                     AND NOT EXISTS (SELECT 1 FROM ezlogs.excluded e WHERE e.table_oid = c.oid)) tables);
 END;
 $$;
 
