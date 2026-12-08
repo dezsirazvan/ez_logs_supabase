@@ -1,5 +1,62 @@
 # Changelog
 
+## 1.7.1
+
+- **Connecting with another key sends the records' names again.** A database moved to another EZLogs company (or given
+  a new key) kept the mark that its existing rows' names were already sent, so the new company read every record by its
+  id. `ezlogs.connect` now notices a different key and sends the names again (the same names a first connect sends, up
+  to 10,000 rows; a new key for the same company sends them once more, harmlessly).
+- **A change made by a database function says which one.** When the app calls a function through Supabase
+  (`supabase.rpc('borrow_tool', …)`), each row it writes now carries the function's name (from the request
+  path PostgREST sets; never its arguments), so the activity reads "Borrowed tool" rather than only the rows
+  it wrote.
+- **A file you delete is yours in the activity log.** Supabase Storage now writes files under its own
+  service-role login, and keeps the person's token (which it has already checked) in the request's
+  headers. A deleted file was recorded without a person, and an upload was named only through the file's
+  owner. Now every write Storage makes (upload, replace, move, delete) carries the signed-in person, read
+  from that checked token exactly as PostgREST's are. Only Storage's own login can take this path: a
+  header set by anyone else changes nothing.
+
+## 1.7.0
+
+- **A large value is never converted to text while your update runs.** Deciding whether a column changed
+  converted large values (a 1 MB JSON document) to text on both sides of each updated row, which could
+  push your update past its statement timeout (and the statement timeout cancels your write). Now a value
+  the update didn't touch is never read (on Postgres 17 the same stored value on both sides; before 17 the
+  same stored size, as before), and the others are compared by their stored binary form (what `REFRESH
+  MATERIALIZED VIEW CONCURRENTLY` uses), exact for every type. On Postgres 17 a large value changed to one
+  of the same size now reads as changed (it read as nothing before); one only sent again never reads as a
+  change. Large values in rows captured row by row (partitioned tables, tables without a one-column key)
+  are measured, never converted, too.
+- **Connecting never makes sign-ins wait.** `connect` read the existing sessions after it had created the
+  trigger on `auth.users`, whose lock made sign-ins and sign-ups wait for that read (seconds on millions
+  of sessions). The read now comes first; the background job creates Supabase's own triggers last, and
+  only in a run that locked none of your tables (their locks then last only until it commits); each waits
+  at most 100 ms for a busy table (2 s before), then tries again later.
+- **The size cap counts the outbox's real size.** Capture paused on an estimate of the waiting rows,
+  which left out the outbox's indexes and large values (up to half its real size). It now pauses once the
+  outbox's size on disk is past the cap and its rows past half of it (space a drained backlog left empty
+  is reused, so it never keeps capture paused), and resumes under a quarter of the cap.
+- **A commit ships at most 50 rows.** The commit that happened to ship (one a second, maybe a sign-in)
+  posted up to 500 waiting rows: tens of milliseconds on that commit during a backlog. The flush job
+  sends the rest.
+- **REPEATABLE READ transactions**: shipping at their commit failed once the shipping state had changed
+  since they began (caught, but the app got a warning and the flush job was not asked for). They now only
+  make sure the job runs, one committer at a time, silently.
+- **A copy restored into another project disconnects itself.** Its key can't be decrypted there (Vault's
+  secrets decrypt only in the project that made them), so it kept capturing and ran the flush job every
+  5 seconds forever. After 10 minutes with the key missing (gone, or failing to decrypt) the database is
+  disconnected, says why in `ezlogs.status()`, and its rows wait for `ezlogs.connect`. Any other failure to
+  read Vault is never acted on.
+- **`ezlogs.tx_marks` is unlogged** (converted last in a background run, so captures skip only for that
+  moment): no WAL, so no backup or replica traffic, and no publication of all tables picks it up. (A publication `FOR ALL TABLES` still includes `ezlogs.outbox`; publish
+  `FOR TABLES IN SCHEMA public` instead if a subscriber doesn't have it.)
+- **Upgrades lock the outbox only at their very end**: a version that adds a column or index now adds it
+  near the end of the script, so captures skipped while it holds the lock (never queued) are a moment's,
+  not the whole script's.
+- **Uninstall waits at most 100 ms for a busy table** (2 s before), so your queries on the tables it
+  already passed never queue behind it; nothing is removed then, run it again.
+
 ## 1.6.4
 
 - **More tables of people keep their names at home.** The names of rows that already exist, sent

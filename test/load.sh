@@ -5,6 +5,11 @@
 #   N=20000 bash load.sh
 set -uo pipefail
 cd "$(dirname "$0")"
+# Another Postgres major: SB_WORKDIR=pg15 bash load.sh (its own stack and ports, never the default one).
+SB_WORKDIR="${SB_WORKDIR:-.}"
+SB="npx supabase --workdir $SB_WORKDIR"
+PROJECT="$(sed -n 's/^project_id = "\(.*\)"/\1/p' "$SB_WORKDIR/supabase/config.toml")"
+case "$PROJECT" in ezlogs-supabase-test*) ;; *) echo "refusing: $SB_WORKDIR is not an ezlogs-supabase-test project" >&2; exit 1 ;; esac
 HERE="$PWD"
 INSTALL="${INSTALL:-$HERE/../sql/install.sql}"   # INSTALL=<file> compares another version
 N="${N:-100000}"
@@ -13,20 +18,20 @@ WORK="$(mktemp -d "$HOME/.ezlogs-supabase-load.XXXXXX")"
 : > "$WORK/received.jsonl"; echo 202 > "$WORK/status"
 
 [ -d node_modules ] || npm install --silent
-npx supabase status >/dev/null 2>&1 || npx supabase start -x studio,imgproxy,inbucket,edge-runtime,logflare,vector,supavisor >/dev/null
-eval "$(npx supabase status -o env 2>/dev/null | grep -E '^DB_URL=')"
+$SB status >/dev/null 2>&1 || $SB start -x studio,imgproxy,inbucket,edge-runtime,logflare,vector,supavisor >/dev/null
+eval "$($SB status -o env 2>/dev/null | grep -E '^DB_URL=')"
 DB="$DB_URL"
 # Only this project's own stack (its own ports, 5532x): another project's stack is someone's dev data,
 # and this script drops tables. The DB_URL port must be the one Docker publishes for our container.
-OWN_PORT="$(docker port supabase_db_ezlogs-supabase-test 5432/tcp 2>/dev/null | head -1 | sed 's/.*://')"
+OWN_PORT="$(docker port supabase_db_$PROJECT 5432/tcp 2>/dev/null | head -1 | sed 's/.*://')"
 case "$DB_URL" in
   *"127.0.0.1:${OWN_PORT:-none}/"*) ;;
-  *) echo "refusing: DB_URL is not the ezlogs-supabase-test stack (port ${OWN_PORT:-not running})" >&2; exit 1 ;;
+  *) echo "refusing: DB_URL is not the $PROJECT stack (port ${OWN_PORT:-not running})" >&2; exit 1 ;;
 esac
 q() { psql "$DB" -X -At -v ON_ERROR_STOP=1 -c "$1"; }
 ms() { local t0; t0=$(python3 -c 'import time;print(time.time())'); psql "$DB" -X -q -v ON_ERROR_STOP=1 -c "$1" >/dev/null || return 1; python3 -c "import time;print(int((time.time()-$t0)*1000))"; }
 
-NET="$(docker network ls --format '{{.Name}}' | grep -m1 'supabase_network_ezlogs-supabase-test')"
+NET="$(docker network ls --format '{{.Name}}' | grep -m1 -x "supabase_network_$PROJECT")"
 docker rm -f ezlogs-load-receiver >/dev/null 2>&1
 docker run -d --rm --name ezlogs-load-receiver --network "$NET" -v "$HERE:/app:ro" -v "$WORK:/work" \
   python:3.12-alpine python -I /app/receiver.py /work/received.jsonl /work/status "$PORT" >/dev/null

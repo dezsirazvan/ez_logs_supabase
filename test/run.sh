@@ -4,6 +4,11 @@
 #   cd test && npm install && bash run.sh
 set -uo pipefail
 cd "$(dirname "$0")"
+# Another Postgres major: SB_WORKDIR=pg15 bash run.sh (its own stack and ports, never the default one).
+SB_WORKDIR="${SB_WORKDIR:-.}"
+SB="npx supabase --workdir $SB_WORKDIR"
+PROJECT="$(sed -n 's/^project_id = "\(.*\)"/\1/p' "$SB_WORKDIR/supabase/config.toml")"
+case "$PROJECT" in ezlogs-supabase-test*) ;; *) echo "refusing: $SB_WORKDIR is not an ezlogs-supabase-test project" >&2; exit 1 ;; esac
 HERE="$PWD"
 INSTALL="$HERE/../sql/install.sql"
 PORT="${RECEIVER_PORT:-8799}"
@@ -13,22 +18,22 @@ LOG="$WORK/received.jsonl"; STATUS="$WORK/status"
 PASS=0; FAIL=0
 
 [ -d node_modules ] || npm install --silent
-npx supabase status >/dev/null 2>&1 || npx supabase start -x studio,imgproxy,inbucket,edge-runtime,logflare,vector,supavisor >/dev/null
-eval "$(npx supabase status -o env 2>/dev/null | grep -E '^(DB_URL|API_URL|PUBLISHABLE_KEY|SECRET_KEY)=')"
+$SB status >/dev/null 2>&1 || $SB start -x studio,imgproxy,inbucket,edge-runtime,logflare,vector,supavisor >/dev/null
+eval "$($SB status -o env 2>/dev/null | grep -E '^(DB_URL|API_URL|PUBLISHABLE_KEY|SECRET_KEY)=')"
 export API_URL PUBLISHABLE_KEY SECRET_KEY
 DB="$DB_URL"
 # Only this project's own stack (its own ports, 5532x): another project's stack is someone's dev data,
 # and this script drops tables. The DB_URL port must be the one Docker publishes for our container.
-OWN_PORT="$(docker port supabase_db_ezlogs-supabase-test 5432/tcp 2>/dev/null | head -1 | sed 's/.*://')"
+OWN_PORT="$(docker port supabase_db_$PROJECT 5432/tcp 2>/dev/null | head -1 | sed 's/.*://')"
 case "$DB_URL" in
   *"127.0.0.1:${OWN_PORT:-none}/"*) ;;
-  *) echo "refusing: DB_URL is not the ezlogs-supabase-test stack (port ${OWN_PORT:-not running})" >&2; exit 1 ;;
+  *) echo "refusing: DB_URL is not the $PROJECT stack (port ${OWN_PORT:-not running})" >&2; exit 1 ;;
 esac
 q() { psql "$DB" -X -At -v ON_ERROR_STOP=1 -c "$1"; }
 
 # The receiver runs in Supabase's own Docker network, as EZLogs would sit on the internet:
 # Docker Desktop's host.docker.internal proxy cuts large uploads, which would test it, not us.
-NET="$(docker network ls --format '{{.Name}}' | grep -m1 'supabase_network_ezlogs-supabase-test')"
+NET="$(docker network ls --format '{{.Name}}' | grep -m1 -x "supabase_network_$PROJECT")"
 docker rm -f ezlogs-test-receiver >/dev/null 2>&1
 docker run -d --rm --name ezlogs-test-receiver --network "$NET" -v "$HERE:/app:ro" -v "$WORK:/work" \
   python:3.12-alpine python -I /app/receiver.py /work/received.jsonl /work/status "$PORT" >/dev/null
@@ -69,7 +74,7 @@ assert a and a == b, (a, b)"
 echo "== setup: a small app (tables, RLS, a storage bucket)"
 q "select ezlogs.uninstall()" >/dev/null 2>&1
 psql "$DB" -X -q -v ON_ERROR_STOP=1 <<'SQL' || { echo "app setup failed"; exit 1; }
-DROP TABLE IF EXISTS public.items, public.feedback, public.later_table, public.pre_connect, public.api_tokens, public.wide, public.invoices, public.bills, public."order-items", public.docs15, public.bulk15, public.pairs15, public.vars15, public.keys15, public.orders15, public.purchases15, public.emb15, public.part15, public.pairs16, public.boxes, public.huge15, public.orphan15, public.schema_migrations_x, public.ar_internal_metadata, public.alias15, public.defer15, public.vc15, public.solo15, public.parent15, public.plain15, public.app_secrets15, public.stale15, public.big15, public.types15, public.ren16, public.inh16_child, public.inh16, public.inh17_child, public.inh17, public.bookings154, public.classes154, public.profiles154, public.contacts154, public.members, public.team_members, public.invitees, public.coach_bios154, public.athletes154, public.contacts16, public.phone_numbers, public.budget16, public.defer163 CASCADE;
+DROP TABLE IF EXISTS public.items, public.feedback, public.later_table, public.pre_connect, public.api_tokens, public.wide, public.invoices, public.bills, public."order-items", public.docs15, public.bulk15, public.pairs15, public.vars15, public.keys15, public.orders15, public.purchases15, public.emb15, public.part15, public.pairs16, public.boxes, public.huge15, public.orphan15, public.schema_migrations_x, public.ar_internal_metadata, public.alias15, public.defer15, public.vc15, public.solo15, public.parent15, public.plain15, public.app_secrets15, public.stale15, public.big15, public.types15, public.ren16, public.inh16_child, public.inh16, public.inh17_child, public.inh17, public.bookings154, public.classes154, public.profiles154, public.contacts154, public.members, public.team_members, public.invitees, public.coach_bios154, public.athletes154, public.contacts16, public.phone_numbers, public.budget16, public.defer163, public.docs17, public.part17, public.wide17, public.bulk17 CASCADE;
 CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions;
 CREATE TABLE public.items (id bigserial PRIMARY KEY, name text UNIQUE NOT NULL, secret_token text,
                            settings jsonb, notes text, pairs jsonb[], created_by uuid DEFAULT auth.uid());
@@ -77,6 +82,11 @@ ALTER TABLE public.items ENABLE ROW LEVEL SECURITY;
 CREATE POLICY items_team ON public.items FOR ALL TO authenticated USING (true) WITH CHECK (true);
 GRANT ALL ON public.items TO authenticated, service_role;
 GRANT USAGE ON SEQUENCE public.items_id_seq TO authenticated, service_role;
+-- 1.7.1: a database function the app calls through PostgREST (supabase.rpc): its rows say which one.
+CREATE OR REPLACE FUNCTION public.add_item(p_name text) RETURNS void LANGUAGE sql SECURITY INVOKER
+  AS $fn$ INSERT INTO public.items(name) VALUES (p_name) $fn$;
+GRANT EXECUTE ON FUNCTION public.add_item(text) TO authenticated;
+NOTIFY pgrst, 'reload schema';
 CREATE TABLE public.feedback (id bigserial PRIMARY KEY, message text NOT NULL);
 ALTER TABLE public.feedback ENABLE ROW LEVEL SECURITY;
 CREATE POLICY feedback_in ON public.feedback FOR INSERT TO anon WITH CHECK (true);
@@ -176,6 +186,9 @@ q "CREATE OR REPLACE FUNCTION ezlogs.endpoint() RETURNS text LANGUAGE sql IMMUTA
 q "select ezlogs.connect('$KEY')" >/dev/null
 q "select ezlogs.reconcile()" >/dev/null
 check "re-applying the install and connecting again sends no names again" test "$(names_sent):$(q "select count(*) from ezlogs.outbox where schema_name = 'ezlogs'")" = "$SENT:0"
+# 1.7.1: another key (a move to another EZLogs company, a new key) sends the names again, as a first connect does
+# (looked at inside the connect's own transaction, then rolled back: nothing sent under the other key).
+check "connecting with another key sends the names again" test "$(psql "$DB" -X -At -v ON_ERROR_STOP=1 -c "begin" -c "select ezlogs.connect('ezldb_another_company_key_000000000000') is not null" -c "select (names_sent_at is null)::text || ':' || (select count(*) from ezlogs.names_sent) from ezlogs.state" -c "rollback" | grep -E "^(true|false):")" = "true:0"
 # A table a migration holds locked is tried again later; the others are not sent twice.
 wait_until "[ \"\$(outbox)\" = 0 ]" 30
 q "delete from ezlogs.names_sent; update ezlogs.state set names_sent_at = null, paused_until = now() + interval '2 minutes'" >/dev/null   # nothing ships meanwhile
@@ -203,7 +216,7 @@ USER_ID="$(python3 -c "import json,sys;print(json.loads(sys.argv[1])['userId'])"
 CID="$(python3 -c "import json,sys;print(json.loads(sys.argv[1])['cid'])" "$FLOW")"
 check "the app's own requests all succeeded" python3 -I -c "
 import json,sys; f=json.loads(sys.argv[1])
-assert f['signUp']=='ok' and f['insert']==201 and f['update']==204 and f['upload']=='ok' and f['delete']==204, f
+assert f['signUp']=='ok' and f['insert']==201 and f['update']==204 and f['upload']=='ok' and f['delete']==204 and f['rpc']==204, f
 assert f['duplicate']==[201,409], f['duplicate']" "$FLOW"
 wait_until "[ \"\$(outbox)\" = 0 ]" 30
 check "everything was delivered and the outbox is empty" test "$(outbox)" = 0
@@ -212,6 +225,11 @@ mine=[r for r in rows if r['schema']=='public' and r['table']=='items' and (r.ge
 assert len(mine)>=3, len(mine)
 c=mine[0]['claims']; assert c['role']=='authenticated' and c['email'].startswith('ana.') and c['name']=='Ana Test' and c['iss'].endswith('/auth/v1'), c
 assert len(c.get('session_id',''))==36, c  # the login's session: names browser reports (1.5.0)"
+expect "a row written by a database function the app called carries its name, and only that row (1.7.1)" "
+by_rpc=[r for r in rows if r['table']=='items' and (r.get('new') or {}).get('name','').startswith('rpc-')]
+assert by_rpc and all(r['claims'].get('rpc')=='add_item' for r in by_rpc), [r['claims'] for r in by_rpc]
+plain=[r for r in rows if r['table']=='items' and (r.get('new') or {}).get('name','').startswith('item-')]
+assert plain and all('rpc' not in r['claims'] for r in plain), [r['claims'] for r in plain]"
 expect "the click's requests share the browser's correlation id" "
 tagged={(r['table'],r['op']) for r in rows if r.get('correlation_id')=='$CID'}
 assert {('items','INSERT'),('items','UPDATE'),('items','DELETE'),('objects','INSERT')} <= tagged, tagged"
@@ -239,8 +257,14 @@ assert len(s)==1 and s[0]['new']=={'id':'00000000-0000-0000-0000-00000000005e','
 expect "an upload names the file and its owner" "
 o=[r for r in rows if r['schema']=='storage' and r['op']=='INSERT'][0]['new']
 assert o['bucket_id']=='files' and o['name'].startswith('$USER_ID/brief-') and o['owner_id']=='$USER_ID' and o['mimetype']=='text/plain', o"
+expect "a file's upload and delete are the signed-in person's, from the token Storage checked (1.7.1)" "
+f=[r for r in rows if r['schema']=='storage' and r['table']=='objects' and ((r.get('new') or r.get('old') or {}).get('name') or '').startswith('$USER_ID/brief-')]
+assert sorted(r['op'] for r in f)==['DELETE','INSERT'], [r['op'] for r in f]
+assert all(r['claims'].get('role')=='authenticated' and r['claims'].get('sub')=='$USER_ID' for r in f), [r['claims'] for r in f]
+assert all(r.get('correlation_id')=='$CID' for r in f), [r.get('correlation_id') for r in f]"
+check "a faked Storage header outside Storage's own login changes nothing" test "$(q "select ezlogs.request_claims()->>'role' from (select set_config('request.jwt.claims', '{\"role\":\"service_role\"}', true), set_config('storage.operation', 'storage.object.delete_many', true), set_config('request.headers', '{\"authorization\":\"Bearer eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYXV0aGVudGljYXRlZCIsInN1YiI6ImZha2UifQ.x\"}', true)) s")" = "service_role"
 expect "every post names the install and the version" "
-assert all(p['version']=='1.6.4' and p['install_id'] and p['supabase_url']=='https://local-test.supabase.co' for p in posts)"
+assert all(p['version']=='1.7.1' and p['install_id'] and p['supabase_url']=='https://local-test.supabase.co' for p in posts)"
 check "the key travels only in the Authorization header" python3 -I -c "
 import json
 for l in open('$LOG'):
@@ -623,7 +647,7 @@ check "status reports the pause" python3 -I -c "import json,sys; s=json.loads(sy
 echo 202 > "$STATUS"
 q "update ezlogs.state set paused_until = null, failures = 0" >/dev/null
 wait_until "[ -z \"\$(q 'select capture_paused_at from ezlogs.state')\" ]" 30
-check "it resumes once the outbox is under half the cap" test -z "$(q 'select capture_paused_at from ezlogs.state')"
+check "it resumes once the outbox is under a quarter of the cap" test -z "$(q 'select capture_paused_at from ezlogs.state')"
 wait_until "[ \"\$(outbox)\" = 0 ]" 30
 q "update ezlogs.state set outbox_cap_bytes = 52428800" >/dev/null
 expect "posts sent while paused said so" "assert any((p.get('capture_paused') or {}).get('reason','').startswith('the outbox') for p in posts)"
@@ -788,6 +812,8 @@ wait "$HOLDER"
 q "delete from public.pairs15 where note = 'held'; delete from public.items where name like 'held-%'" >/dev/null
 
 echo "== 1.6.3: capture never takes a subtransaction id"
+# The probe reads a backend's subtransaction cache, which Postgres shows from 16 on.
+if [ "$(q 'show server_version_num')" -ge 160000 ]; then
 # This backend's subtransaction cache (PG 16+), read once, before the commit: count and overflowed.
 SUBX="select s.subxact_count || ':' || s.subxact_overflowed from pg_stat_get_backend_idset() b cross join lateral pg_stat_get_backend_subxact(b) s where pg_stat_get_backend_pid(b) = pg_backend_pid()"
 check "the probe sees a subtransaction that writes (a control: what every capture cost before 1.6.3)" test "$(psql "$DB" -X -At -q -v ON_ERROR_STOP=1 -c "begin" -c "do \$\$ begin begin insert into public.feedback(message) values ('subx-probe'); exception when others then null; end; end \$\$" -c "$SUBX" -c "rollback")" = "1:false"
@@ -805,6 +831,9 @@ assert len([r for r in rows if r['table']=='items' and r['op']=='UPDATE' and (r.
 assert len([r for r in rows if r['table']=='pairs15' and (r.get('new') or {}).get('note')=='subx'])==100
 assert len([r for r in rows if r['table']=='users' and (r.get('new') or {}).get('email','').startswith('subx-')])==70"
 
+else
+  echo "  skip (pg_stat_get_backend_subxact needs Postgres 16+; capture is the same code on 15)"
+fi
 echo "== 1.6.3: one transaction records at most 10,000 rows one by one, then counts"
 q "create table public.budget16 (id bigserial primary key, note text); grant all on public.budget16 to service_role;" >/dev/null
 wait_until "[ \"\$(tracked public.budget16)\" = 1 ]" 10
@@ -865,12 +894,14 @@ b = [x for x in json.loads(sys.argv[1]) if x['t'] == 'users']
 assert b == [{'t': 'users', 'op': 'INSERT', 'rows': 10000, 'counted': 10000, 'bulk': 1, 'bulk_sub': None, 'txs': 1}], b" "$BUDGET"
 check "and the sign-ups past the budget cost little (20,000 in under 15 s)" python3 -c "assert $T1-$T0 < 15, $T1-$T0"
 # The commit's sending fails (pg_net, Vault, a lock): the counted rows are recorded all the same.
-q "CREATE OR REPLACE FUNCTION ezlogs.send_batch() RETURNS int LANGUAGE plpgsql SET search_path = ezlogs, pg_temp AS \$f\$ BEGIN RAISE EXCEPTION 'send failed (test)'; END \$f\$;
+q "CREATE OR REPLACE FUNCTION ezlogs.send_batch(max_rows int DEFAULT 500) RETURNS int LANGUAGE plpgsql SET search_path = ezlogs, pg_temp AS \$f\$ BEGIN RAISE EXCEPTION 'send failed (test)'; END \$f\$;
    update ezlogs.state set last_sent_at = null" >/dev/null
 q "insert into public.pairs15 select g, g, 'sendfail' from generate_series(60000, 70049) g" >/dev/null 2>&1
 check "a failed send at commit never undoes the counted rows" test "$(q "with t as (select txid from ezlogs.outbox where new_row->>'note' = 'sendfail' limit 1)
   select (select count(*) from ezlogs.outbox where row_count is null and txid = (select txid from t)) + (select coalesce(sum(row_count), 0) from ezlogs.outbox where row_count is not null and txid = (select txid from t))
          || ':' || (select count(*) from ezlogs.outbox where row_count is not null and txid = (select txid from t))")" = "10050:1"
+# Done with that transaction: its counted rows never reach a later check (which one arrives first is timing).
+q "with t as (select txid from ezlogs.outbox where new_row->>'note' = 'sendfail' limit 1) delete from ezlogs.outbox where txid in (select txid from t)" >/dev/null
 psql "$DB" -X -q -v ON_ERROR_STOP=1 -f "$INSTALL" >/dev/null   # today's send_batch again, and the endpoint
 q "CREATE OR REPLACE FUNCTION ezlogs.endpoint() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS \$\$ SELECT '$ENDPOINT' \$\$" >/dev/null
 q "delete from ezlogs.outbox where table_name = 'pairs15' and txid in (select txid from ezlogs.outbox where new_row->>'note' = 'sendfail')" >/dev/null
@@ -879,8 +910,13 @@ q "drop table if exists public.defer163; create table public.defer163 (id bigser
    create or replace function public.defer163_fill() returns trigger language plpgsql as \$f\$ begin insert into public.pairs15 select g, g, 'late' from generate_series(80000, 90049) g; return null; end \$f\$;
    create constraint trigger defer163_fill after insert on public.defer163 deferrable initially deferred for each row execute function public.defer163_fill();" >/dev/null
 wait_until "[ \"\$(tracked public.defer163)\" = 1 ]" 10
+# This section holds more rows than the size cap allows (nothing ships): lift the cap for it, once the
+# background job's reconcile (which sets the cap) has run after the install above.
+wait_until "[ \"\$(q 'select last_reconciled is not null from ezlogs.state')\" = t ]" 30
+q "update ezlogs.state set outbox_cap_bytes = 1073741824, capture_paused_at = null, capture_paused_reason = null" >/dev/null
 q "begin; insert into public.items(name) values ('late-first'); insert into public.defer163(note) values ('x'); commit;" >/dev/null
-check "rows counted after the commit's shipping ran (the app's deferred triggers) are recorded too" test "$(q "select (select count(*) from ezlogs.outbox where table_name = 'pairs15' and new_row->>'note' = 'late') + (select coalesce(sum(row_count), 0) from ezlogs.outbox where table_name = 'pairs15' and row_count is not null and op = 'INSERT' and txid = (select txid from ezlogs.outbox where new_row->>'note' = 'late' limit 1)) || ':' || (select count(*) from ezlogs.tx_marks where txid = (select txid from ezlogs.outbox where new_row->>'note' = 'late' limit 1))")" = "10050:0"
+LATE=$(q "select (select count(*) from ezlogs.outbox where table_name = 'pairs15' and new_row->>'note' = 'late') + (select coalesce(sum(row_count), 0) from ezlogs.outbox where table_name = 'pairs15' and row_count is not null and op = 'INSERT' and txid = (select txid from ezlogs.outbox where new_row->>'note' = 'late' limit 1)) || ':' || (select count(*) from ezlogs.tx_marks where txid = (select txid from ezlogs.outbox where new_row->>'note' = 'late' limit 1))")
+check "rows counted after the commit's shipping ran (the app's deferred triggers) are recorded too" python3 -c "assert '$LATE' == '10050:0', '$LATE'"
 q "delete from ezlogs.outbox where table_name = 'pairs15' and row_count is null and new_row->>'note' = 'late'" >/dev/null
 # The rows recorded one by one are known to arrive (above): send only the counted ones.
 q "delete from ezlogs.outbox where row_count is null and (table_name in ('budget16', 'pairs15') or new_row->>'email' like 'bud-%');
@@ -894,7 +930,7 @@ assert [x for x in b if x not in late] == [('budget16', 'INSERT', 1782), ('budge
 assert len(late) == 1, b"
 q "update ezlogs.state set capture_paused_at = now(), capture_paused_reason = 'test'" >/dev/null
 q "delete from auth.users where email like 'bud-%' or email like 'subx-%'; delete from public.pairs15 where a >= 1000; drop table public.budget16, public.defer163; drop function public.defer163_fill()" >/dev/null
-q "update ezlogs.state set capture_paused_at = null, capture_paused_reason = null" >/dev/null
+q "update ezlogs.state set capture_paused_at = null, capture_paused_reason = null, outbox_cap_bytes = 52428800" >/dev/null
 
 echo "== concurrent writers don't wait for each other"
 START=$(python3 -c 'import time;print(time.time())')
@@ -986,9 +1022,142 @@ assert d and d[-1]['old']['phone']=='' and d[-1]['old']['street_address']=='[red
 check "name_records refuses a personal column" bash -c "psql '$DB' -X -At -c \"select ezlogs.name_records('public.contacts16', 'phone')\" 2>&1 | grep -q 'holds personal data'"
 check "the raw values stay in this database's outbox only until sent (nothing waits)" test "$(outbox)" = 0
 
+echo "== 1.7.0: a large value is never converted to text on the app's update"
+q "create table public.docs17 (id bigserial primary key, title text, doc jsonb, body text);
+   create table public.part17 (id bigint, title text, doc jsonb, primary key (id)) partition by range (id);
+   create table public.part17_a partition of public.part17 for values from (0) to (1000);
+   grant all on public.docs17, public.part17 to service_role;" >/dev/null
+wait_until "[ \"\$(tracked public.docs17)\" = 1 ] && [ \"\$(tracked public.part17)\" = 1 ]" 10
+q "insert into public.docs17 (title, doc, body)
+   select 'd' || g.i, jsonb_build_object('k', (select string_agg(md5(random()::text || x.i || g.i), '') from generate_series(1, 32768) x(i))),
+          (select string_agg(md5(random()::text || y.i || g.i), '') from generate_series(1, 400) y(i))
+     from generate_series(1, 50) g(i);
+   insert into public.part17 select g.i, 'p' || g.i, jsonb_build_object('k', (select string_agg(md5(random()::text || x.i || g.i), '') from generate_series(1, 700) x(i))) from generate_series(1, 3) g(i)" >/dev/null
+wait_until "[ \"\$(outbox)\" = 0 ]" 60
+q "alter table public.docs17 disable trigger ezlogs_capture_upd" >/dev/null
+T0=$(python3 -c 'import time;print(time.time())'); q "update public.docs17 set title = title || '!'" >/dev/null; T1=$(python3 -c 'import time;print(time.time())')
+q "alter table public.docs17 enable trigger ezlogs_capture_upd" >/dev/null
+T2=$(python3 -c 'import time;print(time.time())'); q "update public.docs17 set title = title || '?'" >/dev/null; T3=$(python3 -c 'import time;print(time.time())')
+check "50 rows holding 1 MB of json each: capture adds well under a second (was seconds: each value converted to text twice)" python3 -c "base=$T1-$T0; withc=$T3-$T2; assert withc < base + 0.5, (base, withc)"
+q "update public.docs17 set doc = doc::text::jsonb where id <= 5" >/dev/null                      # sent again, unchanged
+q "update public.docs17 set doc = jsonb_set(doc, '{k}', to_jsonb(overlay(doc->>'k' placing 'Z' from 10 for 1))) where id = 1" >/dev/null   # same size
+q "update public.part17 set title = title || '!' where id = 1" >/dev/null
+q "update public.part17 set doc = doc::text::jsonb where id = 2" >/dev/null
+q "update public.part17 set doc = jsonb_set(doc, '{k}', to_jsonb(overlay(doc->>'k' placing 'Z' from 10 for 1))) where id = 3" >/dev/null
+wait_until "[ \"\$(outbox)\" = 0 ]" 60
+expect "an update of other columns carries no large value, and one sent again unchanged is no change" "
+u=[r for r in rows if r['table']=='docs17' and r['op']=='UPDATE']
+assert len(u)==51, len(u)   # 50 titles (the first update ran without capture, as the baseline), none for the 5 sent again, 1 same-size change
+assert all('doc' not in r['new'] and 'body' not in r['new'] for r in u[:50]), [r['new'] for r in u[:50] if 'doc' in r['new']][:1]"
+expect "a large value changed to one of the same size reads as changed, never as nothing" "
+r=[r for r in rows if r['table']=='docs17' and r['op']=='UPDATE'][-1]
+assert r['new']['doc'].endswith('not recorded]') and r['new']['doc']!=r['old']['doc'], r"
+expect "row by row too (a partitioned table): other columns only; sent again is nothing; same size is changed" "
+u=[r for r in rows if r['table'] in ('part17', 'part17_a') and r['op']=='UPDATE']
+assert len(u)==2, u
+assert u[0]['new']['title']=='p1!' and u[0]['new']['doc']==u[0]['old']['doc'], u[0]
+assert u[1]['new']['doc'].endswith('not recorded]') and u[1]['new']['doc']!=u[1]['old']['doc'], u[1]"
+q "create table public.wide17 (id bigserial primary key, title text, doc jsonb); grant all on public.wide17 to service_role;" >/dev/null
+wait_until "[ \"\$(tracked public.wide17)\" = 1 ]" 10
+q "insert into public.wide17 (title, doc) select 'w' || g.i, jsonb_build_object('k', (select string_agg(md5(random()::text || x.i || g.i), '') from generate_series(1, 700) x(i))) from generate_series(1, 150) g(i)" >/dev/null
+q "update public.wide17 set title = 'same'" >/dev/null
+q "update public.wide17 set doc = doc::text::jsonb" >/dev/null
+q "update public.wide17 set doc = jsonb_set(doc, '{k}', to_jsonb(overlay(doc->>'k' placing 'Z' from 10 for 1)))" >/dev/null
+wait_until "[ \"\$(outbox)\" = 0 ]" 60
+expect "in bulk: what an update set, never a value sent again, and a same-size change" "
+b=[r['bulk']['columns'] for r in rows if r['table']=='wide17' and r['op']=='UPDATE']
+assert b==[{'title': 'same'}, {'doc': {'changed': True}}], b"
+q "create table public.bulk17 (id bigserial primary key, status text, doc jsonb); grant all on public.bulk17 to service_role;" >/dev/null
+wait_until "[ \"\$(tracked public.bulk17)\" = 1 ]" 10
+q "insert into public.bulk17 (status, doc) select 'a', jsonb_build_object('k', (select string_agg(md5(random()::text || x.i || g.i), '') from generate_series(1, 16384) x(i))) from generate_series(1, 120) g(i)" >/dev/null
+wait_until "[ \"\$(outbox)\" = 0 ]" 60
+q "alter table public.bulk17 disable trigger ezlogs_capture_upd" >/dev/null
+T0=$(python3 -c 'import time;print(time.time())'); q "update public.bulk17 set status = 'b'" >/dev/null; T1=$(python3 -c 'import time;print(time.time())')
+q "alter table public.bulk17 enable trigger ezlogs_capture_upd" >/dev/null
+T2=$(python3 -c 'import time;print(time.time())'); q "update public.bulk17 set status = 'c'" >/dev/null; T3=$(python3 -c 'import time;print(time.time())')
+check "a bulk update of another column never reads 120 rows' 500 KB values (they kept their stored form)" python3 -c "base=$T1-$T0; withc=$T3-$T2; assert withc < 1.5 * base + 0.3, (base, withc)"
+q "drop table public.docs17, public.part17, public.wide17, public.bulk17" >/dev/null
+
+echo "== 1.7.0: connect never makes sign-ins wait"
+q "drop trigger ezlogs_capture on auth.users" >/dev/null
+psql "$DB" -X -q -c "begin; lock table auth.users in share mode; select pg_sleep(3); commit;" >/dev/null 2>&1 &
+HOLDER=$!; sleep 1
+T0=$(python3 -c 'import time;print(time.time())'); q "select ezlogs.attach_platform()" >/dev/null 2>&1; T1=$(python3 -c 'import time;print(time.time())')
+check "a busy auth.users is waited for at most 100 ms (sign-ins queue behind a waiting trigger), then retried" python3 -c "assert $T1-$T0 < 0.8, $T1-$T0"
+wait "$HOLDER"
+q "select ezlogs.attach_platform()" >/dev/null
+check "and tracked once free" test "$(q "select count(*) from pg_trigger where tgname='ezlogs_capture' and tgrelid='auth.users'::regclass")" = 1
+check "the sessions read comes before any trigger is made, so no sign-in waits for it" python3 -I -c "
+src = open('$INSTALL').read().split('FUNCTION ezlogs.attach_platform()')[1].split('\$\$;')[0]
+assert src.index('FROM auth.sessions se') < src.index('ON auth.users') < src.index('ON storage.objects'), 'order'"
+
+echo "== 1.7.0: the size cap counts the outbox's real size, never the space a drained backlog left"
+echo 503 > "$STATUS"
+q "update ezlogs.state set paused_until = now() + interval '1 hour'" >/dev/null
+q "update ezlogs.state set outbox_cap_bytes = greatest(1, pg_total_relation_size('ezlogs.outbox') / 2)" >/dev/null
+q "insert into public.items(name) values ('small-1'), ('small-2')" >/dev/null
+q "update ezlogs.state set paused_until = null" >/dev/null; q "select ezlogs.flush()" >/dev/null
+check "an outbox big on disk but nearly empty does not pause capture" test -z "$(q 'select capture_paused_at from ezlogs.state')"
+q "update ezlogs.state set paused_until = now() + interval '1 hour'" >/dev/null
+for i in $(seq 1 30); do echo "insert into public.items(name) values ('fill17-$i-' || repeat('f', 900));"; done | psql "$DB" -X -q
+EST="(select coalesce((select max(id) - min(id) + 1 from ezlogs.outbox), 0) * coalesce((select avg(pg_column_size(o.*)) from (select * from ezlogs.outbox order by id desc limit 100) o), 0))"
+q "update ezlogs.state set outbox_cap_bytes = ($EST * 1.5)::bigint, paused_until = null" >/dev/null; q "select ezlogs.flush()" >/dev/null
+check "rows past half the cap on an outbox past the cap on disk pause it (before 1.7.0: only past the whole cap)" test "$(q "select capture_paused_reason from ezlogs.state")" = "the outbox reached its size limit (EZLogs could not keep up)"
+q "delete from ezlogs.outbox where id in (select id from ezlogs.outbox order by id limit 12); update ezlogs.state set paused_until = now() + interval '1 hour'" >/dev/null
+q "select ezlogs.flush()" >/dev/null
+check "and stays paused while they are over a quarter of it" test -n "$(q 'select capture_paused_at from ezlogs.state')"
+echo 202 > "$STATUS"
+q "update ezlogs.state set paused_until = null, failures = 0" >/dev/null
+wait_until "[ -z \"\$(q 'select capture_paused_at from ezlogs.state')\" ]" 30
+check "it resumes once the rows are under a quarter of the cap" test -z "$(q 'select capture_paused_at from ezlogs.state')"
+q "update ezlogs.state set outbox_cap_bytes = 52428800" >/dev/null
+wait_until "[ \"\$(outbox)\" = 0 ]" 30
+
+echo "== 1.7.0: shipping at commit"
+check "tx_marks is unlogged: no WAL, never in a publication of all tables" test "$(q "select relpersistence from pg_class where oid = 'ezlogs.tx_marks'::regclass")" = u
+q "select cron.unschedule('ezlogs-flush') where exists (select 1 from cron.job where jobname = 'ezlogs-flush')" >/dev/null
+q "update ezlogs.state set last_sent_at = clock_timestamp()" >/dev/null
+RR=$(psql "$DB" -X -q -v ON_ERROR_STOP=1 2>&1 <<SQL
+begin isolation level repeatable read;
+select 1;
+\! psql "$DB" -X -q -c "update ezlogs.state set last_sent_at = clock_timestamp() - interval '1 minute'"
+insert into public.items(name) values ('repeatable-read');
+commit;
+SQL
+)
+printf '%s' "$RR" > "$WORK/rr.out"
+check "a REPEATABLE READ transaction commits without a warning, after the state changed" bash -c "! grep -qiE 'warning|error' '$WORK/rr.out'"
+check "and the flush job is asked for" test "$(flush_job)" = 1
+wait_until "[ \"\$(outbox)\" = 0 ]" 30
+expect "and its row arrives" "assert any((r.get('new') or {}).get('name')=='repeatable-read' for r in rows)"
+q "update ezlogs.state set paused_until = now() + interval '1 hour'" >/dev/null
+q "do \$\$ begin for i in 1..120 loop insert into public.items(name) values ('backlog-' || i); end loop; end \$\$" >/dev/null
+q "select cron.unschedule('ezlogs-flush') where exists (select 1 from cron.job where jobname = 'ezlogs-flush')" >/dev/null
+q "update ezlogs.state set paused_until = null, last_sent_at = null" >/dev/null
+q "insert into public.items(name) values ('ships-the-backlog')" >/dev/null
+SENT_AT_COMMIT=$(q "select count(*) from ezlogs.outbox where request_id is not null")
+check "a commit posts at most 50 waiting rows; the flush job sends the rest" python3 -c "assert 1 <= $SENT_AT_COMMIT <= 50, $SENT_AT_COMMIT"
+wait_until "[ \"\$(outbox)\" = 0 ]" 30
+check "and all of them arrive" test "$(outbox)" = 0
+
+echo "== 1.7.0: a copy restored into another project (its key can't be read) disconnects itself"
+q "delete from vault.secrets where name = 'ezlogs_ingest_key'" >/dev/null
+q "insert into public.items(name) values ('key-gone')" >/dev/null
+q "select ezlogs.flush()" >/dev/null
+check "a key that can't be read is waited out first (never a passing failure)" test "$(q "select (connected_at is not null)::text || ':' || (select count(*) from ezlogs.key_watch) from ezlogs.state")" = "true:1"
+q "update ezlogs.key_watch set missing_since = now() - interval '11 minutes'" >/dev/null
+q "select ezlogs.flush()" >/dev/null
+check "after 10 minutes it is disconnected, says why, and its job is gone" test "$(q "select (connected_at is null)::text || ':' || (last_error like 'The EZLogs key can''t be read%')::text from ezlogs.state"):$(flush_job)" = "true:true:0"
+BEFORE_COPY=$(outbox)
+q "insert into public.items(name) values ('written-in-the-copy')" >/dev/null
+check "and records nothing more" test "$(outbox)" = "$BEFORE_COPY"
+q "select ezlogs.connect('$KEY')" >/dev/null
+wait_until "[ \"\$(outbox)\" = 0 ]" 30
+check "connecting again sends what waited" test "$(q "select (connected_at is not null)::text || ':' || (select count(*) from ezlogs.key_watch) from ezlogs.state"):$(outbox)" = "true:0:0"
+
 echo "== status and uninstall"
-check "connect says which version is running" bash -c "psql '$DB' -X -At -c \"select ezlogs.connect('$KEY')\" | grep -q '^Connected (EZLogs 1.6.4)\. Now recording changes to [0-9][0-9]* tables\?, '"
-check "status reports the connection" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='1.6.4' and s['waiting_rows']==0 and s['dropped_total']>=1, s" "$(q 'select ezlogs.status()')"
+check "connect says which version is running" bash -c "psql '$DB' -X -At -c \"select ezlogs.connect('$KEY')\" | grep -q '^Connected (EZLogs 1.7.1)\. Now recording changes to [0-9][0-9]* tables\?, '"
+check "status reports the connection" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='1.7.1' and s['waiting_rows']==0 and s['dropped_total']>=1, s" "$(q 'select ezlogs.status()')"
 check "the table created before connect is tracked since" test "$(tracked public.pre_connect)" = 1
 echo "== 1.5.5: Security Advisor, credential names, a busy table"
 check "every ezlogs function pins its search_path (Advisor lint function_search_path_mutable)" test "$(q "select count(*) from pg_proc where pronamespace = 'ezlogs'::regnamespace and not exists (select 1 from unnest(coalesce(proconfig, '{}')) c where c like 'search_path=%')")" = 0
@@ -996,7 +1165,10 @@ check "credential names are left out" test "$(q "select bool_and(ezlogs.is_sensi
 check "ordinary names are still recorded" test "$(q "select bool_or(ezlogs.is_sensitive_key(k)) from unnest(array['key_results','cookies','webhooks','stripe_webhook_events','webhook_id','authorizations','title','status','sort_key','monkey','dsnap']) k")" = f
 psql "$DB" -X -q -c "begin; lock table public.items in access exclusive mode; select pg_sleep(6); commit;" >/dev/null 2>&1 &
 HOLDER=$!; sleep 1
-check "uninstall waits at most 2 s for a busy table and removes nothing" bash -c "out=\$(psql '$DB' -X -At -c 'select ezlogs.uninstall()' 2>&1); echo \"\$out\" | grep -q 'busy right now, so nothing was removed' && test \"\$(psql '$DB' -X -At -c \"select count(*) from pg_namespace where nspname='ezlogs'\")\" = 1"
+T0=$(python3 -c 'import time;print(time.time())')
+check "uninstall waits at most 100 ms for a busy table and removes nothing" bash -c "out=\$(psql '$DB' -X -At -c 'select ezlogs.uninstall()' 2>&1); echo \"\$out\" | grep -q 'busy right now, so nothing was removed' && test \"\$(psql '$DB' -X -At -c \"select count(*) from pg_namespace where nspname='ezlogs'\")\" = 1"
+T1=$(python3 -c 'import time;print(time.time())')
+check "and gives up at once" python3 -c "assert $T1-$T0 < 1.0, $T1-$T0"
 wait "$HOLDER"
 # The app's own object over an ezlogs table: uninstall names it and removes nothing (never a cascade).
 q "create view public.my_outbox_view as select count(*) as n from ezlogs.outbox" >/dev/null

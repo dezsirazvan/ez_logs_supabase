@@ -33,8 +33,10 @@ if (step === "user-flow") {
   out.insert = ins.status;
   out.itemId = ins.data?.id;
   out.update = (await sb.from("items").update({ name: `renamed-${stamp}` }).eq("id", ins.data.id)).status;
+  out.rpc = (await sb.rpc("add_item", { p_name: `rpc-${stamp}` })).status;
   const up = await sb.storage.from("files").upload(`${out.userId}/brief-${stamp}.txt`, new Blob(["hello"], { type: "text/plain" }), { contentType: "text/plain" });
   out.upload = up.error?.message || "ok";
+  out.remove = (await sb.storage.from("files").remove([`${out.userId}/brief-${stamp}.txt`])).error?.message || "ok";
   out.delete = (await sb.from("items").delete().eq("id", ins.data.id)).status;
   const dup = await sb.from("items").insert({ name: "fixed-duplicate-name" });
   const dup2 = await sb.from("items").insert({ name: "fixed-duplicate-name" });

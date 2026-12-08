@@ -6,11 +6,16 @@
 # Earlier releases are read from git history, so this runs in the monorepo checkout only.
 set -uo pipefail
 cd "$(dirname "$0")"
+# Another Postgres major: SB_WORKDIR=pg15 bash upgrade.sh (its own stack and ports, never the default one).
+SB_WORKDIR="${SB_WORKDIR:-.}"
+SB="npx supabase --workdir $SB_WORKDIR"
+PROJECT="$(sed -n 's/^project_id = "\(.*\)"/\1/p' "$SB_WORKDIR/supabase/config.toml")"
+case "$PROJECT" in ezlogs-supabase-test*) ;; *) echo "refusing: $SB_WORKDIR is not an ezlogs-supabase-test project" >&2; exit 1 ;; esac
 HERE="$PWD"
 INSTALL="$HERE/../sql/install.sql"
 PORT="${RECEIVER_PORT:-8799}"
 # release => the commit that shipped it
-RELEASES="1.3.0:687e179c 1.3.1:23be4425 1.4.0:4c674101 1.5.0:b4981a45 1.6.2:73fb71df"
+RELEASES="1.3.0:687e179c 1.3.1:23be4425 1.4.0:4c674101 1.5.0:b4981a45 1.6.2:73fb71df 1.6.4:438b256c 1.7.0:6681f164"
 CURRENT="$(grep -m1 -E "FUNCTION ezlogs\.version\(\)" "$INSTALL" | grep -oE "[0-9]+\.[0-9]+\.[0-9]+")"
 [ -n "$CURRENT" ] || { echo "could not read the version from install.sql"; exit 1; }
 
@@ -21,12 +26,12 @@ LOG="$WORK/received.jsonl"; STATUS="$WORK/status"
 PASS=0; FAIL=0
 
 [ -d node_modules ] || npm install --silent
-npx supabase status >/dev/null 2>&1 || npx supabase start -x studio,imgproxy,inbucket,edge-runtime,logflare,vector,supavisor >/dev/null
-eval "$(npx supabase status -o env 2>/dev/null | grep -E '^DB_URL=')"
+$SB status >/dev/null 2>&1 || $SB start -x studio,imgproxy,inbucket,edge-runtime,logflare,vector,supavisor >/dev/null
+eval "$($SB status -o env 2>/dev/null | grep -E '^DB_URL=')"
 DB="$DB_URL"
 q() { psql "$DB" -X -At -v ON_ERROR_STOP=1 -c "$1"; }
 
-NET="$(docker network ls --format '{{.Name}}' | grep -m1 'supabase_network_ezlogs-supabase-test')"
+NET="$(docker network ls --format '{{.Name}}' | grep -m1 -x "supabase_network_$PROJECT")"
 docker rm -f ezlogs-test-receiver >/dev/null 2>&1
 docker run -d --rm --name ezlogs-test-receiver --network "$NET" -v "$HERE:/app:ro" -v "$WORK:/work" \
   python:3.12-alpine python -I /app/receiver.py /work/received.jsonl /work/status "$PORT" >/dev/null
@@ -94,11 +99,11 @@ assert any(str((r.get('new') or {}).get('name', '')).startswith('queued-') for p
   check "still connected, now $CURRENT" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='$CURRENT', s" "$(q 'select ezlogs.status()')"
   wait_until "[ \"\$(triggers)\" = ezlogs_capture_del,ezlogs_capture_ins,ezlogs_capture_upd ]" 30
   check "the table has today's capture only, never two at once" test "$(triggers)" = "ezlogs_capture_del,ezlogs_capture_ins,ezlogs_capture_upd"
-  if [ "$OLD" = 1.6.2 ]; then
+  if [ "$OLD" = 1.6.2 ] || [ "$OLD" = 1.6.4 ] || [ "$OLD" = 1.7.0 ]; then
     # 1.6.3: an upgrade replaces the capture functions' bodies, never the triggers (no table lock).
     bodies() { q "select bool_and(p.prosrc like '-- ezlogs capture $CURRENT' || chr(10) || '%') from pg_trigger t join pg_proc p on p.oid = t.tgfoid where t.tgrelid = 'public.up_items'::regclass and t.tgname like 'ezlogs%'"; }
     wait_until "[ \"\$(bodies)\" = t ]" 30
-    check "from 1.6.2 the capture functions get today's bodies" test "$(bodies)" = t
+    check "from $OLD the capture functions get today's bodies" test "$(bodies)" = t
     check "and the triggers are the same ones (never dropped and made again)" test "$(q "select string_agg(oid::text, ',' order by oid) from pg_trigger where tgrelid = 'public.up_items'::regclass and tgname like 'ezlogs%'")" = "$TRIGGER_OIDS"
   fi
 
@@ -106,7 +111,10 @@ assert any(str((r.get('new') or {}).get('name', '')).startswith('queued-') for p
   # Speeds the test up: skips the old release's backoff (at most 10 minutes), which a real upgrade waits out.
   q "update ezlogs.state set paused_until = null, failures = 0" >/dev/null
   writes after-1 after-2
+  q "update public.up_items set name = 'after-1-renamed' where name = 'after-1'" >/dev/null
   wait_until "[ \"\$(outbox)\" = 0 ]" 60
+  wait_until "[ \"\$(q \"select relpersistence from pg_class where oid = 'ezlogs.tx_marks'::regclass\")\" = u ]" 30
+  check "tx_marks becomes unlogged (1.7.0) once the background job runs" test "$(q "select relpersistence from pg_class where oid = 'ezlogs.tx_marks'::regclass")" = u
   check "everything is delivered" test "$(outbox)" = 0
   expect "every insert arrives exactly once, before, during and after the upgrade" "
 from collections import Counter
@@ -115,7 +123,7 @@ want = ['sent-1','sent-2','sent-3','during-1','during-2','after-1','after-2'] + 
 assert sorted(got.elements()) == sorted(want), (got, len(rows))"
   expect "the updates (queued, in the upgrade window) and the delete arrive exactly once" "
 ups = sorted((r.get('new') or {}).get('name') for r in rows if r['op'] == 'UPDATE')
-assert ups == ['during-1-renamed', 'queued-1-renamed'], ups
+assert ups == ['after-1-renamed', 'during-1-renamed', 'queued-1-renamed'], ups
 assert [r['op'] for r in rows if r['op'] == 'DELETE'] == ['DELETE']"
 done
 

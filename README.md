@@ -97,8 +97,8 @@ and an update that changed only them is not recorded.
 - Disk use is bounded: at most 500,000 waiting rows, kept at most 7 days. Rows dropped for
   that are counted in `ezlogs.status()` and in EZLogs.
 - It can never fill your database: one transaction adds at most 10 MB of recorded rows plus
-  one statement's (at most 100 rows; past that, only counts), and when the waiting rows pass 5% of the database (at least
-  10 MB, at most 50 MB), recording pauses until they drain to half. Changes made meanwhile are not
+  one statement's (at most 100 rows; past that, only counts), and when the outbox passes 5% of the database on disk (at
+  least 10 MB, at most 50 MB) with its waiting rows over half of that, recording pauses until they drain to a quarter. Changes made meanwhile are not
   recorded, and EZLogs shows the pause on its install page. It also pauses after an hour of
   EZLogs refusing the key (revoked, or the plan stopped), and resumes once EZLogs accepts it
   again or you run `connect` with a new key.
@@ -141,7 +141,15 @@ and an update that changed only them is not recorded.
   leaves.
 - A `SERIALIZABLE` transaction ships nothing itself, to avoid conflicts with your
   transaction. Its rows go out with the next other write. If every write in your app is
-  serializable, run `select ezlogs.ensure_flush_job();` after writing.
+  serializable, run `select ezlogs.ensure_flush_job();` after writing. A `REPEATABLE READ`
+  transaction only makes sure the background job runs (1.7.0).
+- Connecting never makes sign-ins wait: existing sessions are read before any trigger is made,
+  and a trigger on Supabase's own tables waits at most 100 ms for a busy table, then is retried.
+- A copy of this database restored into another project can't read the key (Vault decrypts only
+  where it encrypted): after 10 minutes it disconnects itself, and `ezlogs.status()` says why.
+- A logical-replication publication `FOR ALL TABLES` includes `ezlogs.outbox` (never
+  `ezlogs.tx_marks`, which is unlogged): if a subscriber doesn't have it, publish
+  `FOR TABLES IN SCHEMA public` instead.
 
 ## Manage
 
