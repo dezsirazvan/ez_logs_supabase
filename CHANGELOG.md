@@ -1,6 +1,54 @@
 # Changelog
 
-## 1.6.2
+## 1.6.4
+
+- **More tables of people keep their names at home.** The names of rows that already exist, sent
+  once after `connect`, leave out a table named like people or the accounts they belong to. That
+  list now also has the roles a person plays (recipients, invitees, inviters, senders, approvers,
+  reviewers, requesters, actors) and parents. It applies to names not sent yet; EZLogs itself no
+  longer keeps names from these tables, whichever version sent them. As before, a name list can't
+  recognise every table of people: leave any table out with `select ezlogs.untrack('public.<table>');`.
+
+## 1.6.3
+
+- **Capture never uses a subtransaction id.** Every capture used to wrap its insert into
+  `ezlogs.outbox` in an exception block that swallowed its errors. A block that catches errors is a
+  subtransaction, and one that writes takes its own transaction id: a transaction that ran more
+  than 64 captured statements (or wrote more than 64 rows into a table captured row by row,
+  `auth.users`, `storage.objects`) overflowed Postgres's per-session subtransaction cache, which
+  slows every session of the database (worst on read replicas). Now the work that can fail
+  (reading the row, the login, the tags) runs in a block that writes nothing, and the inserts run
+  after it: plain inserts into EZLogs' own tables, which have no constraint that can refuse them, so
+  they can only fail where your own write fails too (disk full). Their locks are taken inside that
+  block first, without waiting (NOWAIT): while the outbox is held (a VACUUM FULL, pg_repack, an
+  upgrade) the change is skipped at once, instead of your write waiting for it (Supabase's roles
+  wait forever by default, until a statement timeout cancels your write); that transaction's
+  changes are then skipped with one warning, not one per row. So that a vacuum never holds these
+  tables, `ezlogs.outbox` and `ezlogs.tx_marks` are set to `vacuum_truncate = false` (Postgres 12
+  and later; set once, at install, upgrade or the background job's next pass): a vacuum no longer
+  locks them to give back their emptied pages, which the next rows reuse. A removed outbox still
+  never fails a write. The commit's own shipping step keeps one such block, once per transaction
+  (two when it records counted changes, below).
+- **One transaction can no longer fill the database.** The size cap was only checked by the
+  background job, every 5 seconds, so one transaction (a 5-million-row import into a partitioned
+  table, 200,000 sign-ups in a script) wrote one outbox row per row until it ended. Now a
+  transaction records at most 10 MB of rows one by one (each row counts as at least 1,000 bytes,
+  so at most 10,000 rows; the statement that crosses the limit, at most 100 rows, is still recorded
+  whole), in every capture path. Further changes are counted, not read, and
+  recorded at commit as one bulk row per table and operation with the exact count, the same shape
+  as a statement over 100 rows, so EZLogs shows them as one bulk step with how many rows. The count is
+  the rows written, less updates that wrote a row back exactly as it was (an update of a column you
+  left out, such as a heartbeat, is still counted). If two people's changes share one count, the
+  count names neither. The counts are written in their own step at commit, so a failed send never
+  loses them, and changes your own deferred triggers make after EZLogs shipped are counted and
+  recorded too. Under `SET CONSTRAINTS ALL IMMEDIATE` the counts are never final, so they are not
+  recorded.
+- **Upgrades take no lock on your tables.** A table's capture triggers carried the EZLogs version
+  in their signature, so every upgrade dropped and re-created each table's triggers (a short
+  exclusive lock per table). The signature now only describes the table, and an upgrade replaces
+  the capture functions' bodies (no lock); a table is attached again only when its columns, key or
+  settings change. Triggers attached by 1.6.2 are kept as they are. Replacing a body locks nothing,
+  so the background job's limit of 10 tables per run applies only to tables it attaches again.
 
 - **The connect message counts tables in plain English:** "Now recording changes to 1 table" (was
   "1 tables"). Nothing else changes.

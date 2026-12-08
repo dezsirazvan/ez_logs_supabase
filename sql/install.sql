@@ -20,7 +20,10 @@
 --     one row trigger), on auth.users (sign-ups, sign-ins, account changes), on auth.sessions (a
 --     new session's id and user only) and on storage.objects (files), writing into ezlogs.outbox
 --     with sensitive and ignored columns removed (inside json too) and large values replaced by
---     their size; an update carries what changed; a statement over 100 rows is one bulk row;
+--     their size; an update carries what changed; a statement over 100 rows is one bulk row; one
+--     transaction records at most 10 MB of rows one by one (at most 10,000 rows, plus the rest of
+--     the statement that crosses it), and past that each table's changes are one bulk row with
+--     their count (the rows written, less updates that wrote a row back as it was);
 --   * once, after connect: the id and name of existing rows of the tables other tables point at
 --     (classes a booking names), so a new booking reads "for class 'Power Hour'" even if that
 --     class never changes; never tables tied to sign-in accounts or named like people or
@@ -32,12 +35,16 @@
 --     removes itself, so an idle project runs nothing of ours and still pauses normally.
 --
 -- Guarantees:
---   * it never blocks or breaks a write: per-statement work is one bounded insert that swallows
---     its own errors; the work at commit is bounded, index-only, takes no lock anyone waits for
+--   * it never blocks or breaks a write: the work that can fail (reading the row, the login, the
+--     tags) swallows its own errors and writes nothing, so it never costs a subtransaction id
+--     (more than 64 in one transaction slow every session of the database); the only writes are
+--     plain inserts into EZLogs' own tables, which fail only where the app's write fails too
+--     (disk full); the work at commit is bounded, index-only, takes no lock anyone waits for
 --     and swallows its own errors; everything else (confirmations, cleanup, attaching tables)
 --     runs in the flush job, with short lock timeouts;
 --   * it never fills the database: past 50 MB waiting (or 5% of the database) capture pauses
---     until the outbox drains to half;
+--     until the outbox drains to half, and no single transaction adds more than 10 MB plus at most
+--     one statement's rows (at most 100 rows, under 80 KB each);
 --   * nothing here is reachable through Supabase's HTTP API (own schema, no grants);
 --   * data only ever goes to app.ezlogs.io (hard-coded, not a setting);
 --   * the key lives in Supabase Vault (readable there by the database owner and service_role,
@@ -231,11 +238,44 @@ CREATE TABLE IF NOT EXISTS ezlogs.tx_marks (
   marked_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
+-- The outbox and tx_marks are emptied by DELETE all the time, and a vacuum then truncates their
+-- empty tail holding an ACCESS EXCLUSIVE lock (seconds on a large drained outbox). It gives way
+-- only to a lock request that waits, and capture never waits (ezlogs.capture_mode, NOWAIT), so
+-- every capture in that window would be skipped. vacuum_truncate = false (Postgres 12+) keeps
+-- the empty pages for the next rows instead. Only when not set yet, so a re-run takes no lock;
+-- busy now (at most 2 s, SHARE UPDATE EXCLUSIVE, which writes never wait for): the next run of
+-- reconcile sets it. ezlogs.state is never deleted from (one row), so it has no empty tail.
+CREATE OR REPLACE FUNCTION ezlogs.keep_tail() RETURNS void
+  LANGUAGE plpgsql
+  SET search_path = ezlogs, pg_temp
+AS $$
+DECLARE
+  t    regclass;
+  prev text := current_setting('lock_timeout');
+BEGIN
+  IF current_setting('server_version_num')::int < 120000 THEN
+    RETURN;
+  END IF;
+  FOR t IN SELECT c.oid::regclass FROM pg_class c
+            WHERE c.oid IN (to_regclass('ezlogs.outbox'), to_regclass('ezlogs.tx_marks'))
+              AND NOT 'vacuum_truncate=false' = ANY(COALESCE(c.reloptions, '{}')) LOOP
+    BEGIN
+      PERFORM set_config('lock_timeout', '2s', true);
+      EXECUTE format('ALTER TABLE %s SET (vacuum_truncate = false)', t);
+    EXCEPTION WHEN others THEN
+      RAISE NOTICE '[ezlogs] % is busy right now; it is set up on the next run (%)', t, SQLERRM;
+    END;
+    PERFORM set_config('lock_timeout', prev, true);
+  END LOOP;
+END;
+$$;
+SELECT ezlogs.keep_tail();
+
 -- ---------------------------------------------------------------------------------------
 -- Constants
 -- ---------------------------------------------------------------------------------------
 
-CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.6.2' $$;
+CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.6.4' $$;
 
 -- Where data goes. A constant, never a setting: nothing inside the database can point the
 -- capture at another host.
@@ -549,6 +589,13 @@ AS $$ SELECT to_jsonb(format('[%s bytes, not recorded]', bytes)) $$;
 -- bulk step, like Rails' update_all), never one row each.
 CREATE OR REPLACE FUNCTION ezlogs.bulk_threshold() RETURNS int LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT 100 $$;
 
+-- What one transaction records row by row (1.6.3): 10 MB of row data, each row counted as at least
+-- 1,000 bytes, so at most 10,000 rows. Past it, changes are only counted (ezlogs.count_overflow)
+-- and recorded at commit as one bulk row per table, operation and actor (ezlogs.write_overflow), so
+-- one transaction (an import of millions of rows, a loop of single-row writes) can never fill the
+-- database before the flush job's size cap sees it.
+CREATE OR REPLACE FUNCTION ezlogs.tx_budget() RETURNS bigint LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT 10000000::bigint $$;
+
 -- Whether capture is paused (see state). begin_capture reads the flag itself since 1.5.3; kept for a
 -- begin_capture from an older version that still calls it while an upgrade runs.
 CREATE OR REPLACE FUNCTION ezlogs.capture_paused() RETURNS boolean
@@ -556,12 +603,177 @@ CREATE OR REPLACE FUNCTION ezlogs.capture_paused() RETURNS boolean
   SET search_path = ezlogs, pg_temp
 AS $$ SELECT EXISTS (SELECT 1 FROM ezlogs.state WHERE one AND capture_paused_at IS NOT NULL) $$;
 
--- Called by every capture before it records: true to record, false while capture is paused or
--- the database was never connected (1.5.3: a branch, a preview or a `db reset` that runs this file
--- but never ezlogs.connect() records nothing, so nothing waits in the outbox that nobody ships).
--- The first call in a transaction marks it (shipping then runs once, at its commit; while paused
--- the commit still wakes the flush job, which resumes capture) and reads the pause flag; later
--- calls in the same transaction read both from a transaction-local setting, never a table.
+-- ---------------------------------------------------------------------------------------
+-- The capture contract (1.6.3), kept by every capture function:
+--   * it never breaks the app's write: everything that can fail (reading the row, the login, the
+--     tags, masking) runs in an exception block that WRITES NOTHING. Such a block is a
+--     subtransaction, but one that only reads takes no transaction id (set_config(..., true) is
+--     not a write). A block that writes would take one per row or statement, and more than 64 in
+--     one transaction overflow each session's subtransaction cache and slow every session of the
+--     database (SubtransSLRU, worst on read replicas);
+--   * the writes (ezlogs.write_capture) run outside any exception block: plain inserts into
+--     ezlogs.outbox (no constraint but its own key, filled from its own sequence, and an op CHECK
+--     that only ever gets INSERT, UPDATE or DELETE) and ezlogs.tx_marks (ON CONFLICT DO NOTHING on
+--     its key, the only constraint), each skipped if the table was removed by hand. Their locks
+--     are taken inside the block first (ezlogs.capture_mode), so they never wait. They can only
+--     fail where the app's own write fails too: disk full, out of memory.
+-- ---------------------------------------------------------------------------------------
+
+-- Whether this capture records ('record'), and whether it is the transaction's first, which must
+-- mark the transaction ('mark+record'; 'mark' while capture is paused: the commit still wakes the
+-- flush job, which resumes capture). 'skip': paused or never connected (1.5.3: a branch, a preview
+-- or a `db reset` that runs this file but never ezlogs.connect() records nothing, so nothing waits
+-- in the outbox that nobody ships). Later calls in a transaction read a transaction-local setting,
+-- never a table. Writes nothing: callers run it inside their exception block and the mark itself
+-- is written by ezlogs.write_capture. The first call takes its tables' locks here, inside that
+-- block, with NOWAIT: a table someone holds (a VACUUM FULL, pg_repack, an upgrade) skips the capture
+-- at once instead of making the app's write wait (Supabase's roles wait forever by default, until a
+-- statement_timeout cancels the write itself), and the inserts after it never wait.
+CREATE OR REPLACE FUNCTION ezlogs.capture_mode() RETURNS text
+  LANGUAGE plpgsql
+  SET search_path = ezlogs, pg_temp
+AS $$
+DECLARE
+  tx     text := txid_current()::text;
+  cached text := current_setting('ezlogs.tx', true);
+  live   boolean;
+  paused boolean;
+BEGIN
+  IF cached LIKE tx || ':%' THEN
+    RETURN CASE WHEN cached = tx || ':record' THEN 'record' ELSE 'skip' END;
+  END IF;
+  -- Once per transaction. A table held by someone else (or removed by hand): this transaction's
+  -- changes are skipped, with one warning, never one per row of a large statement.
+  BEGIN
+    LOCK TABLE ezlogs.state IN ACCESS SHARE MODE NOWAIT;
+    SELECT connected_at IS NOT NULL, capture_paused_at IS NOT NULL INTO live, paused FROM ezlogs.state WHERE one;
+    IF live IS TRUE THEN
+      LOCK TABLE ezlogs.outbox, ezlogs.tx_marks IN ROW EXCLUSIVE MODE NOWAIT;
+    END IF;
+  EXCEPTION WHEN others THEN
+    RAISE WARNING '[ezlogs] this transaction''s changes are not recorded (the write continues): %', SQLERRM;
+    PERFORM set_config('ezlogs.tx', tx || ':busy', true);
+    RETURN 'skip';
+  END;
+  IF live IS NOT TRUE THEN
+    PERFORM set_config('ezlogs.tx', tx || ':off', true);
+    RETURN 'skip';
+  END IF;
+  PERFORM set_config('ezlogs.tx', tx || CASE WHEN paused THEN ':paused' ELSE ':record' END, true);
+  RETURN CASE WHEN paused THEN 'mark' ELSE 'mark+record' END;
+END;
+$$;
+
+-- After a capture failed (its block rolled back, and with it the setting capture_mode keeps): note
+-- it, so the commit asks for the tables to be attached again (most often the table changed and its
+-- capture function is out of date), and say whether the transaction still needs its mark.
+-- Writes nothing, never raises.
+CREATE OR REPLACE FUNCTION ezlogs.mode_after_failure() RETURNS text
+  LANGUAGE plpgsql
+  SET search_path = ezlogs, pg_temp
+AS $$
+BEGIN
+  PERFORM set_config('ezlogs.capture_failed', '1', true);
+  RETURN CASE WHEN ezlogs.capture_mode() LIKE 'mark%' THEN 'mark' ELSE 'skip' END;
+EXCEPTION WHEN others THEN
+  RETURN 'skip';
+END;
+$$;
+
+-- The budget spent so far is the transaction-local setting ezlogs.tx_bytes (no write), read and
+-- added to inline where it is used: a helper with its own search_path costs each capture ~15 µs.
+
+-- Changes past the budget: counted per table and operation in transaction-local settings (no
+-- write), with the actor of the first one; a change by another actor (claims or correlation id)
+-- makes the count's actor unknown rather than wrong. ezlogs.write_overflow records them at commit.
+-- What is counted: rows written, less an update that wrote a row back exactly as it was. (An update
+-- of only left-out columns, a heartbeat, is counted: telling it apart means reading the row.)
+-- True when the commit's shipping already ran (the app's own deferred triggers write after it):
+-- the caller then marks the transaction again, so the commit records these counts too.
+DROP FUNCTION IF EXISTS ezlogs.count_overflow(text, text, text, bigint);
+CREATE OR REPLACE FUNCTION ezlogs.count_overflow(p_schema text, p_table text, p_op text, n bigint) RETURNS boolean
+  LANGUAGE plpgsql
+  SET search_path = ezlogs, pg_temp
+AS $$
+DECLARE
+  claims jsonb := ezlogs.request_claims();
+  cid    text := ezlogs.request_correlation_id();
+  who    text := COALESCE(claims::text, '') || '|' || COALESCE(cid, '');
+  k      text := md5(p_schema || '.' || p_table || '|' || p_op);
+  cur    text := NULLIF(current_setting('ezlogs.over_' || k, true), '');
+  remark boolean := false;
+BEGIN
+  IF n <= 0 THEN
+    RETURN false;
+  END IF;
+  IF cur IS NULL THEN
+    remark := current_setting('ezlogs.shipped_tx', true) = txid_current()::text;
+    PERFORM set_config('ezlogs.over',
+      (COALESCE(NULLIF(current_setting('ezlogs.over', true), ''), '[]')::jsonb
+       || jsonb_build_array(jsonb_build_object('k', k, 'schema', p_schema, 'table', p_table, 'op', p_op,
+                                               'claims', claims, 'cid', cid)))::text, true);
+    PERFORM set_config('ezlogs.overwho_' || k, who, true);
+  ELSIF current_setting('ezlogs.overwho_' || k, true) IS DISTINCT FROM who THEN
+    PERFORM set_config('ezlogs.overwho_' || k, '?', true);
+  END IF;
+  PERFORM set_config('ezlogs.over_' || k, (COALESCE(cur::bigint, 0) + n)::text, true);
+  RETURN remark;
+END;
+$$;
+
+-- At commit (ezlogs.ship_at_commit): the counted changes, one bulk row each, the shape a statement
+-- over ezlogs.bulk_threshold() rows has (row_count, and bulk without columns: a count only).
+CREATE OR REPLACE FUNCTION ezlogs.write_overflow() RETURNS void
+  LANGUAGE plpgsql
+  SET search_path = ezlogs, pg_temp
+AS $$
+DECLARE
+  e     jsonb;
+  mixed boolean;
+BEGIN
+  FOR e IN SELECT value FROM jsonb_array_elements(COALESCE(NULLIF(current_setting('ezlogs.over', true), ''), '[]')::jsonb) LOOP
+    mixed := current_setting('ezlogs.overwho_' || (e->>'k'), true) = '?';
+    INSERT INTO ezlogs.outbox (schema_name, table_name, op, row_count, bulk, claims, correlation_id)
+    VALUES (e->>'schema', e->>'table', e->>'op', NULLIF(current_setting('ezlogs.over_' || (e->>'k'), true), '')::bigint,
+            '{}'::jsonb, CASE WHEN NOT mixed THEN NULLIF(e->'claims', 'null'::jsonb) END, CASE WHEN NOT mixed THEN e->>'cid' END);
+    PERFORM set_config('ezlogs.over_' || (e->>'k'), '', true);
+  END LOOP;
+  PERFORM set_config('ezlogs.over', '', true);
+END;
+$$;
+
+-- The only writes a capture makes, outside any exception block (see the contract above): the
+-- transaction's mark when mode asks for it, then its rows (olds, news and rids, one element per
+-- row) or one bulk row (row_count, bulk). No exception block here, on purpose.
+CREATE OR REPLACE FUNCTION ezlogs.write_capture(mode text, p_schema text, p_table text, p_op text,
+                                                olds jsonb[], news jsonb[], rids text[], p_claims jsonb, p_cid text,
+                                                p_count bigint DEFAULT NULL, p_bulk jsonb DEFAULT NULL)
+  RETURNS void
+  LANGUAGE plpgsql
+  SET search_path = ezlogs, pg_temp
+AS $$
+BEGIN
+  IF mode IS NULL OR mode = 'skip' THEN
+    RETURN;
+  END IF;
+  IF mode LIKE 'mark%' AND to_regclass('ezlogs.tx_marks') IS NOT NULL THEN
+    INSERT INTO ezlogs.tx_marks (txid) VALUES (txid_current()) ON CONFLICT DO NOTHING;
+  END IF;
+  IF mode NOT LIKE '%record' OR to_regclass('ezlogs.outbox') IS NULL THEN
+    RETURN;
+  END IF;
+  IF p_bulk IS NOT NULL THEN
+    INSERT INTO ezlogs.outbox (schema_name, table_name, op, row_count, bulk, claims, correlation_id)
+    VALUES (p_schema, p_table, p_op, p_count, p_bulk, p_claims, p_cid);
+  ELSIF rids IS NOT NULL THEN
+    INSERT INTO ezlogs.outbox (schema_name, table_name, op, old_row, new_row, resource_id, claims, correlation_id)
+    SELECT p_schema, p_table, p_op, u.o, u.n, u.r, p_claims, p_cid FROM unnest(olds, news, rids) AS u(o, n, r);
+  END IF;
+END;
+$$;
+
+-- 1.5.0 to 1.6.2's way to start a capture (it writes the mark itself): kept only for a capture
+-- function made by 1.6.2 that runs until the flush job replaces its body (seconds after an upgrade).
 CREATE OR REPLACE FUNCTION ezlogs.begin_capture() RETURNS boolean
   LANGUAGE plpgsql
   SET search_path = ezlogs, pg_temp
@@ -719,27 +931,46 @@ BEGIN
 END;
 $$;
 
--- Every outbox row fits in one post: after cap_size, a change whose before and after images
--- still exceed 40 KB keeps only its id and a note (a 250-column row can).
-CREATE OR REPLACE FUNCTION ezlogs.enqueue(p_schema text, p_table text, p_op text, p_old jsonb, p_new jsonb, p_resource_id text)
-  RETURNS void
+-- A row trigger's change as it is stored (1.6.3: what ezlogs.enqueue did before it wrote): every
+-- outbox row fits in one post, so after cap_size a change whose before and after images still
+-- exceed 40 KB keeps only a note (a 250-column row can). Its size (at least 1,000 bytes) is spent
+-- from the transaction's budget. Writes nothing.
+DROP FUNCTION IF EXISTS ezlogs.enqueue(text, text, text, jsonb, jsonb, text);
+CREATE OR REPLACE FUNCTION ezlogs.prepare_row(INOUT old_j jsonb, INOUT new_j jsonb)
+  LANGUAGE plpgsql
+  SET search_path = ezlogs, pg_temp
+AS $$
+BEGIN
+  old_j := ezlogs.cap_size(old_j);
+  new_j := ezlogs.cap_size(new_j);
+  IF octet_length(COALESCE(old_j::text, '')) + octet_length(COALESCE(new_j::text, '')) > 40960 THEN
+    old_j := CASE WHEN old_j IS NOT NULL THEN jsonb_build_object('note', 'row too large to record') END;
+    new_j := CASE WHEN new_j IS NOT NULL THEN jsonb_build_object('note', 'row too large to record') END;
+  END IF;
+  PERFORM set_config('ezlogs.tx_bytes', (COALESCE(NULLIF(current_setting('ezlogs.tx_bytes', true), '')::bigint, 0)
+                     + greatest(1000, COALESCE(pg_column_size(old_j), 0) + COALESCE(pg_column_size(new_j), 0)))::text, true);
+END;
+$$;
+
+-- Where a row trigger starts (inside its exception block, writing nothing): capture_mode, and past
+-- the transaction's budget the change is counted (ezlogs.count_overflow), never read, and the
+-- answer drops 'record' ('mark' when the transaction must be marked again). unchanged: an update
+-- that wrote the row back exactly as it was (OLD *= NEW), which is not counted.
+DROP FUNCTION IF EXISTS ezlogs.row_mode(text, text, text);
+CREATE OR REPLACE FUNCTION ezlogs.row_mode(p_schema text, p_table text, p_op text, unchanged boolean) RETURNS text
   LANGUAGE plpgsql
   SET search_path = ezlogs, pg_temp
 AS $$
 DECLARE
-  old_c jsonb := ezlogs.cap_size(p_old);
-  new_c jsonb := ezlogs.cap_size(p_new);
+  m text := ezlogs.capture_mode();
 BEGIN
-  IF octet_length(COALESCE(old_c::text, '')) + octet_length(COALESCE(new_c::text, '')) > 40960 THEN
-    old_c := CASE WHEN old_c IS NOT NULL THEN jsonb_build_object('note', 'row too large to record') END;
-    new_c := CASE WHEN new_c IS NOT NULL THEN jsonb_build_object('note', 'row too large to record') END;
+  IF m LIKE '%record' AND COALESCE(NULLIF(current_setting('ezlogs.tx_bytes', true), '')::bigint, 0) >= ezlogs.tx_budget() THEN
+    IF ezlogs.count_overflow(p_schema, p_table, p_op, CASE WHEN unchanged THEN 0 ELSE 1 END) OR m LIKE 'mark%' THEN
+      RETURN 'mark';
+    END IF;
+    RETURN 'skip';
   END IF;
-  IF NOT ezlogs.begin_capture() THEN
-    RETURN;
-  END IF;
-  INSERT INTO ezlogs.outbox (schema_name, table_name, op, old_row, new_row, resource_id, claims, correlation_id)
-  VALUES (p_schema, p_table, p_op, old_c, new_c, left(p_resource_id, 200),
-          ezlogs.request_claims(), ezlogs.request_correlation_id());
+  RETURN m;
 END;
 $$;
 
@@ -757,55 +988,71 @@ CREATE OR REPLACE FUNCTION ezlogs.capture_row() RETURNS trigger
 AS $$
 DECLARE
   pk       text := COALESCE(NULLIF(TG_ARGV[0], ''), 'id');
+  tbl      text := COALESCE(NULLIF(TG_ARGV[4], ''), TG_TABLE_NAME);
+  mode     text;
+  ready    boolean := false;
   old_raw  jsonb;
   new_raw  jsonb;
   old_json jsonb;
   new_json jsonb;
+  rid      text;
+  claims   jsonb;
+  cid      text;
   col      text;
 BEGIN
-  IF TG_OP <> 'INSERT' THEN old_raw := to_jsonb(OLD); END IF;
-  IF TG_OP <> 'DELETE' THEN new_raw := to_jsonb(NEW); END IF;
+  -- The capture contract (see ezlogs.write_capture): this block writes nothing.
+  BEGIN
+    mode := ezlogs.row_mode(TG_TABLE_SCHEMA, tbl, TG_OP, TG_OP = 'UPDATE' AND OLD *= NEW);
+    IF mode LIKE '%record' THEN
+      IF TG_OP <> 'INSERT' THEN old_raw := to_jsonb(OLD); END IF;
+      IF TG_OP <> 'DELETE' THEN new_raw := to_jsonb(NEW); END IF;
 
-  -- Fast path: drop the precomputed sensitive columns. If the columns changed since the
-  -- trigger was attached, check every key by name instead.
-  IF TG_NARGS >= 6
-     AND TG_ARGV[3] = ezlogs.patterns_version()
-     AND ARRAY(SELECT jsonb_object_keys(COALESCE(new_raw, old_raw))) = TG_ARGV[2]::text[] THEN
-    old_json := old_raw - TG_ARGV[1]::text[];
-    new_json := new_raw - TG_ARGV[1]::text[];
-    FOREACH col IN ARRAY TG_ARGV[5]::text[] LOOP
-      IF old_json ? col THEN old_json := jsonb_set(old_json, ARRAY[col], COALESCE(ezlogs.strip_nested(old_json->col, 1), 'null')); END IF;
-      IF new_json ? col THEN new_json := jsonb_set(new_json, ARRAY[col], COALESCE(ezlogs.strip_nested(new_json->col, 1), 'null')); END IF;
-    END LOOP;
-  ELSE
-    old_json := ezlogs.strip_nested(old_raw);
-    new_json := ezlogs.strip_nested(new_raw);
-    IF TG_NARGS >= 2 THEN   -- left-out columns too (secret-named ones are already gone)
-      old_json := old_json - TG_ARGV[1]::text[];
-      new_json := new_json - TG_ARGV[1]::text[];
+      -- Fast path: drop the precomputed sensitive columns. If the columns changed since the
+      -- trigger was attached, check every key by name instead.
+      IF TG_NARGS >= 6
+         AND TG_ARGV[3] = ezlogs.patterns_version()
+         AND ARRAY(SELECT jsonb_object_keys(COALESCE(new_raw, old_raw))) = TG_ARGV[2]::text[] THEN
+        old_json := old_raw - TG_ARGV[1]::text[];
+        new_json := new_raw - TG_ARGV[1]::text[];
+        FOREACH col IN ARRAY TG_ARGV[5]::text[] LOOP
+          IF old_json ? col THEN old_json := jsonb_set(old_json, ARRAY[col], COALESCE(ezlogs.strip_nested(old_json->col, 1), 'null')); END IF;
+          IF new_json ? col THEN new_json := jsonb_set(new_json, ARRAY[col], COALESCE(ezlogs.strip_nested(new_json->col, 1), 'null')); END IF;
+        END LOOP;
+      ELSE
+        old_json := ezlogs.strip_nested(old_raw);
+        new_json := ezlogs.strip_nested(new_raw);
+        IF TG_NARGS >= 2 THEN   -- left-out columns too (secret-named ones are already gone)
+          old_json := old_json - TG_ARGV[1]::text[];
+          new_json := new_json - TG_ARGV[1]::text[];
+        END IF;
+      END IF;
+
+      IF NOT (TG_OP = 'UPDATE' AND old_json = new_json) THEN
+        rid := left(COALESCE(new_json->>pk, old_json->>pk), 200);
+        SELECT * INTO old_json, new_json FROM ezlogs.prepare_row(old_json, new_json);
+        claims := ezlogs.request_claims();
+        cid := ezlogs.request_correlation_id();
+        ready := true;
+      END IF;
     END IF;
-  END IF;
-
-  IF TG_OP = 'UPDATE' AND old_json = new_json THEN
-    RETURN NULL;
-  END IF;
-
-  PERFORM ezlogs.enqueue(TG_TABLE_SCHEMA, COALESCE(NULLIF(TG_ARGV[4], ''), TG_TABLE_NAME), TG_OP,
-                         old_json, new_json, COALESCE(new_json->>pk, old_json->>pk));
-  RETURN NULL;
-EXCEPTION WHEN others THEN
-  -- Never break the app's write. Losing one change is recoverable; a failed save is not.
-  RAISE WARNING '[ezlogs] capture on %.% failed (write continues): %', TG_TABLE_SCHEMA, TG_TABLE_NAME, SQLERRM;
+  EXCEPTION WHEN others THEN
+    -- Never break the app's write. Losing one change is recoverable; a failed save is not.
+    RAISE WARNING '[ezlogs] capture on %.% failed (write continues): %', TG_TABLE_SCHEMA, TG_TABLE_NAME, SQLERRM;
+    mode := NULL;   -- the block's settings rolled back with it: the next capture marks the transaction
+    ready := false;
+  END;
+  PERFORM ezlogs.write_capture(mode, TG_TABLE_SCHEMA, tbl, TG_OP, ARRAY[old_json], ARRAY[new_json], CASE WHEN ready THEN ARRAY[rid] END,
+                               claims, cid);
   RETURN NULL;
 END;
 $$;
 
 -- 1.5.0: app tables with a one-column primary key are captured once per statement, not per row
 -- (three triggers: Postgres allows a transition table only on a single-event trigger), each by a
--- function made for that table at attach (ezlogs.capture_source): one INSERT ... SELECT inside one
--- exception block, whatever the row count, so an import or a bulk update never opens a
--- subtransaction per row. Its select list leaves sensitive and ignored columns out and replaces
--- bytea, vector, tsvector and any value over 8 KB by its stored size, never reading it.
+-- function made for that table at attach (ezlogs.capture_source): one read-only exception block
+-- and one INSERT outside it (the capture contract), whatever the row count. Its select list leaves
+-- sensitive and ignored columns out and replaces bytea, vector, tsvector and any value over 8 KB by
+-- its stored size, never reading it.
 
 -- A captured row as it is stored: sensitive keys dropped inside json columns, oversized values
 -- replaced by their size, and a row that still would not fit in a post replaced by a note.
@@ -907,77 +1154,106 @@ DECLARE
   bulk    text;
   rows_q  text;
 BEGIN
+  -- Each part fills fn.summary (one bulk row; NULL when nothing changed) or fn.olds, fn.news and
+  -- fn.rids (one element per row), and writes nothing: ezlogs.write_capture writes them.
   IF op = 'UPDATE' THEN
     -- A statement that changed keys: its old and new rows can't be paired, so it is recorded as a
     -- count (never as one row's values moved onto another).
     rows_q := format(
-      'IF EXISTS (SELECT 1 FROM n nk WHERE NOT EXISTS (SELECT 1 FROM o ok WHERE ok.%1$I %5$s nk.%1$I)) THEN '
-      '  INSERT INTO ezlogs.outbox (schema_name, table_name, op, row_count, bulk, claims, correlation_id) '
-      '  VALUES (''public'', %2$L, ''UPDATE'', fn.cnt, jsonb_build_object(''columns'', jsonb_build_object(%1$L, ''{"changed": true}''::jsonb), ''sample_ids'', %3$s), fn.claims, fn.cid); '
+      'IF EXISTS (SELECT 1 FROM n nk WHERE NOT EXISTS (SELECT 1 FROM o ok WHERE ok.%1$I %4$s nk.%1$I)) THEN '
+      '  fn.summary := jsonb_build_object(''columns'', jsonb_build_object(%1$L, ''{"changed": true}''::jsonb), ''sample_ids'', %2$s); '
       'ELSE '
-      '  INSERT INTO ezlogs.outbox (schema_name, table_name, op, old_row, new_row, resource_id, claims, correlation_id) '
-      '  SELECT ''public'', %2$L, ''UPDATE'', d.old_out, d.new_out, left(nw.%1$I::text, 200), fn.claims, fn.cid '
-      '  FROM (SELECT %4$s FROM n) nw JOIN (SELECT %4$s FROM o) od ON od.%1$I %5$s nw.%1$I '
-      '  CROSS JOIN LATERAL ezlogs.diff_rows(ezlogs.finish_row(to_jsonb(od.*), %6$L::text[]), ezlogs.finish_row(to_jsonb(nw.*), %6$L::text[]), %7$L::text[]) d '
+      '  SELECT array_agg(d.old_out), array_agg(d.new_out), array_agg(left(nw.%1$I::text, 200)), '
+      '         sum(greatest(1000, COALESCE(pg_column_size(d.old_out), 0) + pg_column_size(d.new_out))) INTO fn.olds, fn.news, fn.rids, fn.cost '
+      '  FROM (SELECT %3$s FROM n) nw JOIN (SELECT %3$s FROM o) od ON od.%1$I %4$s nw.%1$I '
+      '  CROSS JOIN LATERAL ezlogs.diff_rows(ezlogs.finish_row(to_jsonb(od.*), %5$L::text[]), ezlogs.finish_row(to_jsonb(nw.*), %5$L::text[]), %6$L::text[]) d '
       '  WHERE d.new_out IS NOT NULL; '
       'END IF;',
-      pk, tbl, samples, sel, pk_eq, jcols, keep);
+      pk, samples, sel, pk_eq, jcols, keep);
     bulk := format(
       'IF fn.cnt <= ezlogs.bulk_summary_max() AND NOT EXISTS (SELECT nk.%1$I FROM n nk EXCEPT ALL SELECT ok.%1$I FROM o ok) THEN '
       '  SELECT jsonb_build_object(''columns'', %2$s, ''sample_ids'', %3$s) INTO fn.summary FROM n JOIN o ON o.%1$I %4$s n.%1$I; '
-      '  IF fn.summary IS NULL OR fn.summary->''columns'' = ''{}''::jsonb THEN RETURN NULL; END IF; '
+      '  IF fn.summary->''columns'' = ''{}''::jsonb THEN fn.summary := NULL; END IF; '
       'ELSE '
       '  fn.summary := jsonb_build_object(''sample_ids'', %3$s); '
-      'END IF; '
-      'INSERT INTO ezlogs.outbox (schema_name, table_name, op, row_count, bulk, claims, correlation_id) '
-      'VALUES (''public'', %5$L, ''UPDATE'', fn.cnt, fn.summary, fn.claims, fn.cid);',
-      pk, COALESCE(NULLIF(summary, ''), '''{}''::jsonb'), samples, pk_eq, tbl);
+      'END IF;',
+      pk, COALESCE(NULLIF(summary, ''), '''{}''::jsonb'), samples, pk_eq);
   ELSE
-    bulk := format(
-      'INSERT INTO ezlogs.outbox (schema_name, table_name, op, row_count, bulk, claims, correlation_id) '
-      'VALUES (''public'', %1$L, %2$L, fn.cnt, jsonb_build_object(''sample_ids'', %3$s), fn.claims, fn.cid);',
-      tbl, op, samples);
+    bulk := format('fn.summary := jsonb_build_object(''sample_ids'', %s);', samples);
     rows_q := format(
-      'INSERT INTO ezlogs.outbox (schema_name, table_name, op, %1$s, resource_id, claims, correlation_id) '
-      'SELECT ''public'', %2$L, %3$L, ezlogs.finish_row(to_jsonb(s.*), %4$L::text[]), left(s.%5$I::text, 200), fn.claims, fn.cid '
-      'FROM (SELECT %6$s FROM %7$s) s;',
-      CASE op WHEN 'DELETE' THEN 'old_row' ELSE 'new_row' END, tbl, op, jcols, pk, sel, tr);
+      'SELECT array_agg(NULL::jsonb), array_agg(r.j), array_agg(r.id), sum(greatest(1000, pg_column_size(r.j))) INTO %3$s, fn.rids, fn.cost '
+      'FROM (SELECT ezlogs.finish_row(to_jsonb(s.*), %1$L::text[]) AS j, left(s.%2$I::text, 200) AS id FROM (SELECT %4$s FROM %5$s) s) r;',
+      jcols, pk, CASE op WHEN 'DELETE' THEN 'fn.news, fn.olds' ELSE 'fn.olds, fn.news' END, sel, tr);
   END IF;
-  RETURN format($body$
+  -- The first line names the version that made it: ezlogs.attach_needed replaces an older body
+  -- (CREATE OR REPLACE, no lock on the table), so an upgrade never re-attaches a table.
+  RETURN format($body$-- ezlogs capture %4$s
 #variable_conflict use_column
 <<fn>>
 DECLARE
   cnt     bigint;
+  mode    text;
   claims  jsonb;
   cid     text;
   summary jsonb;
+  olds    jsonb[];
+  news    jsonb[];
+  rids    text[];
+  cost    bigint;
 BEGIN
-  SELECT count(*) INTO fn.cnt FROM %1$s;
-  IF fn.cnt = 0 OR NOT ezlogs.begin_capture() THEN
-    RETURN NULL;
-  END IF;
-  fn.claims := ezlogs.request_claims();
-  fn.cid := ezlogs.request_correlation_id();
-  IF fn.cnt > ezlogs.bulk_threshold() THEN
-    %2$s
-  ELSE
-    %3$s
-  END IF;
-  RETURN NULL;
-EXCEPTION WHEN others THEN
-  -- Never break the app's write. Losing one statement's changes is recoverable; a failed save is not.
-  RAISE WARNING '[ezlogs] capture on %%.%% failed (write continues): %%', TG_TABLE_SCHEMA, TG_TABLE_NAME, SQLERRM;
-  -- Most often the table changed and this function is out of date (a host without event triggers):
-  -- at commit, the flush job is asked to re-attach tables (ezlogs.ship_at_commit).
+  -- The capture contract (see ezlogs.write_capture): this block writes nothing.
   BEGIN
-    PERFORM set_config('ezlogs.capture_failed', '1', true);
-    PERFORM ezlogs.begin_capture();
+    SELECT count(*) INTO fn.cnt FROM %1$s;
+    IF fn.cnt > 0 THEN
+      fn.mode := ezlogs.capture_mode();
+    END IF;
+    IF fn.mode LIKE '%%record' THEN
+      fn.claims := ezlogs.request_claims();
+      fn.cid := ezlogs.request_correlation_id();
+      IF COALESCE(NULLIF(current_setting('ezlogs.tx_bytes', true), '')::bigint, 0) >= ezlogs.tx_budget() THEN
+        IF ezlogs.count_overflow('public', %5$L, %6$L, %7$s) THEN
+          fn.mode := 'mark';   -- the commit's shipping already ran: mark the transaction again
+        END IF;
+      ELSIF fn.cnt > ezlogs.bulk_threshold() THEN
+        %2$s
+      ELSE
+        %3$s
+      END IF;
+      IF fn.summary IS NOT NULL OR fn.cost IS NOT NULL THEN
+        PERFORM set_config('ezlogs.tx_bytes', (COALESCE(NULLIF(current_setting('ezlogs.tx_bytes', true), '')::bigint, 0)
+                                               + CASE WHEN fn.summary IS NOT NULL THEN 1000 ELSE fn.cost END)::text, true);
+      END IF;
+    END IF;
   EXCEPTION WHEN others THEN
-    NULL;
+    -- Never break the app's write. Losing one statement's changes is recoverable; a failed save is not.
+    RAISE WARNING '[ezlogs] capture on %%.%% failed (write continues): %%', TG_TABLE_SCHEMA, TG_TABLE_NAME, SQLERRM;
+    fn.summary := NULL;
+    fn.rids := NULL;
+    -- Most often the table changed and this function is out of date (a host without event triggers):
+    -- at commit, the flush job is asked to re-attach tables (ezlogs.ship_at_commit).
+    fn.mode := ezlogs.mode_after_failure();
   END;
+  -- ezlogs.write_capture's writes, inline (a call would cost each statement ~15 µs).
+  IF fn.mode LIKE 'mark%%' AND to_regclass('ezlogs.tx_marks') IS NOT NULL THEN
+    INSERT INTO ezlogs.tx_marks (txid) VALUES (txid_current()) ON CONFLICT DO NOTHING;
+  END IF;
+  IF fn.mode LIKE '%%record' AND to_regclass('ezlogs.outbox') IS NOT NULL THEN
+    IF fn.summary IS NOT NULL THEN
+      INSERT INTO ezlogs.outbox (schema_name, table_name, op, row_count, bulk, claims, correlation_id)
+      VALUES ('public', %5$L, %6$L, fn.cnt, fn.summary, fn.claims, fn.cid);
+    ELSIF fn.rids IS NOT NULL THEN
+      INSERT INTO ezlogs.outbox (schema_name, table_name, op, old_row, new_row, resource_id, claims, correlation_id)
+      SELECT 'public', %5$L, %6$L, u.o, u.n, u.r, fn.claims, fn.cid FROM unnest(fn.olds, fn.news, fn.rids) AS u(o, n, r);
+    END IF;
+  END IF;
   RETURN NULL;
 END;
-$body$, tr, bulk, rows_q);
+$body$, tr, bulk, rows_q, ezlogs.version(), tbl, op,
+  -- What a statement past the budget counts: its rows, less (an update of at most
+  -- bulk_summary_max() rows) the ones written back exactly as they were.
+  CASE WHEN op = 'UPDATE'
+       THEN format('CASE WHEN fn.cnt <= ezlogs.bulk_summary_max() THEN fn.cnt - (SELECT count(*) FROM n nk JOIN o ok ON ok.%1$I %2$s nk.%1$I WHERE nk *= ok) ELSE fn.cnt END', pk, pk_eq)
+       ELSE 'fn.cnt' END);
 END;
 $$;
 
@@ -1014,23 +1290,40 @@ CREATE OR REPLACE FUNCTION ezlogs.capture_auth_user() RETURNS trigger
   SET search_path = ezlogs, pg_temp
 AS $$
 DECLARE
+  mode     text;
+  ready    boolean := false;
   old_json jsonb;
   new_json jsonb;
+  rid      text;
+  claims   jsonb;
+  cid      text;
 BEGIN
-  IF TG_OP <> 'INSERT' THEN old_json := ezlogs.auth_user_view(to_jsonb(OLD)); END IF;
-  IF TG_OP <> 'DELETE' THEN new_json := ezlogs.auth_user_view(to_jsonb(NEW)); END IF;
-  -- A password change is only a fact: that the hash differs. Nothing derived from it is kept.
-  IF TG_OP = 'UPDATE' AND to_jsonb(OLD)->>'encrypted_password' IS DISTINCT FROM to_jsonb(NEW)->>'encrypted_password' THEN
-    new_json := new_json || '{"pw_changed": true}'::jsonb;
-  END IF;
-  IF TG_OP = 'UPDATE' AND old_json = new_json THEN
-    RETURN NULL;
-  END IF;
-  PERFORM ezlogs.enqueue('auth', 'users', TG_OP, old_json, new_json, COALESCE(new_json->>'id', old_json->>'id'));
-  RETURN NULL;
-EXCEPTION WHEN others THEN
-  -- An error here must never block a sign-up or sign-in.
-  RAISE WARNING '[ezlogs] capture on auth.users failed (write continues): %', SQLERRM;
+  -- The capture contract (see ezlogs.write_capture): this block writes nothing.
+  BEGIN
+    mode := ezlogs.row_mode('auth', 'users', TG_OP, TG_OP = 'UPDATE' AND OLD *= NEW);
+    IF mode LIKE '%record' THEN
+      IF TG_OP <> 'INSERT' THEN old_json := ezlogs.auth_user_view(to_jsonb(OLD)); END IF;
+      IF TG_OP <> 'DELETE' THEN new_json := ezlogs.auth_user_view(to_jsonb(NEW)); END IF;
+      -- A password change is only a fact: that the hash differs. Nothing derived from it is kept.
+      IF TG_OP = 'UPDATE' AND to_jsonb(OLD)->>'encrypted_password' IS DISTINCT FROM to_jsonb(NEW)->>'encrypted_password' THEN
+        new_json := new_json || '{"pw_changed": true}'::jsonb;
+      END IF;
+      IF NOT (TG_OP = 'UPDATE' AND old_json = new_json) THEN
+        rid := left(COALESCE(new_json->>'id', old_json->>'id'), 200);
+        SELECT * INTO old_json, new_json FROM ezlogs.prepare_row(old_json, new_json);
+        claims := ezlogs.request_claims();
+        cid := ezlogs.request_correlation_id();
+        ready := true;
+      END IF;
+    END IF;
+  EXCEPTION WHEN others THEN
+    -- An error here must never block a sign-up or sign-in.
+    RAISE WARNING '[ezlogs] capture on auth.users failed (write continues): %', SQLERRM;
+    mode := NULL;
+    ready := false;
+  END;
+  PERFORM ezlogs.write_capture(mode, 'auth', 'users', TG_OP, ARRAY[old_json], ARRAY[new_json], CASE WHEN ready THEN ARRAY[rid] END,
+                               claims, cid);
   RETURN NULL;
 END;
 $$;
@@ -1045,16 +1338,32 @@ CREATE OR REPLACE FUNCTION ezlogs.capture_auth_session() RETURNS trigger
   SET search_path = ezlogs, pg_temp
 AS $$
 DECLARE
-  j jsonb;
+  mode     text;
+  ready    boolean := false;
+  j        jsonb;
+  new_json jsonb;
+  claims   jsonb;
+  cid      text;
 BEGIN
-  j := to_jsonb(NEW);
-  PERFORM ezlogs.enqueue('auth', 'sessions', 'INSERT', NULL,
-                         jsonb_strip_nulls(jsonb_build_object('id', j->'id', 'user_id', j->'user_id', 'created_at', j->'created_at')),
-                         j->>'id');
-  RETURN NULL;
-EXCEPTION WHEN others THEN
-  -- An error here must never block a sign-in.
-  RAISE WARNING '[ezlogs] capture on auth.sessions failed (sign-in continues): %', SQLERRM;
+  -- The capture contract (see ezlogs.write_capture): this block writes nothing.
+  BEGIN
+    mode := ezlogs.row_mode('auth', 'sessions', 'INSERT', false);
+    IF mode LIKE '%record' THEN
+      j := to_jsonb(NEW);
+      new_json := (ezlogs.prepare_row(NULL, jsonb_strip_nulls(jsonb_build_object('id', j->'id', 'user_id', j->'user_id',
+                                                                                 'created_at', j->'created_at')))).new_j;
+      claims := ezlogs.request_claims();
+      cid := ezlogs.request_correlation_id();
+      ready := true;
+    END IF;
+  EXCEPTION WHEN others THEN
+    -- An error here must never block a sign-in.
+    RAISE WARNING '[ezlogs] capture on auth.sessions failed (sign-in continues): %', SQLERRM;
+    mode := NULL;
+    ready := false;
+  END;
+  PERFORM ezlogs.write_capture(mode, 'auth', 'sessions', 'INSERT', ARRAY[NULL::jsonb], ARRAY[new_json],
+                               CASE WHEN ready THEN ARRAY[left(j->>'id', 200)] END, claims, cid);
   RETURN NULL;
 END;
 $$;
@@ -1081,18 +1390,35 @@ CREATE OR REPLACE FUNCTION ezlogs.capture_storage_object() RETURNS trigger
   SET search_path = ezlogs, pg_temp
 AS $$
 DECLARE
+  mode     text;
+  ready    boolean := false;
   old_json jsonb;
   new_json jsonb;
+  rid      text;
+  claims   jsonb;
+  cid      text;
 BEGIN
-  IF TG_OP <> 'INSERT' THEN old_json := ezlogs.storage_object_view(to_jsonb(OLD)); END IF;
-  IF TG_OP <> 'DELETE' THEN new_json := ezlogs.storage_object_view(to_jsonb(NEW)); END IF;
-  IF TG_OP = 'UPDATE' AND old_json = new_json THEN
-    RETURN NULL;
-  END IF;
-  PERFORM ezlogs.enqueue('storage', 'objects', TG_OP, old_json, new_json, COALESCE(new_json->>'id', old_json->>'id'));
-  RETURN NULL;
-EXCEPTION WHEN others THEN
-  RAISE WARNING '[ezlogs] capture on storage.objects failed (write continues): %', SQLERRM;
+  -- The capture contract (see ezlogs.write_capture): this block writes nothing.
+  BEGIN
+    mode := ezlogs.row_mode('storage', 'objects', TG_OP, TG_OP = 'UPDATE' AND OLD *= NEW);
+    IF mode LIKE '%record' THEN
+      IF TG_OP <> 'INSERT' THEN old_json := ezlogs.storage_object_view(to_jsonb(OLD)); END IF;
+      IF TG_OP <> 'DELETE' THEN new_json := ezlogs.storage_object_view(to_jsonb(NEW)); END IF;
+      IF NOT (TG_OP = 'UPDATE' AND old_json = new_json) THEN
+        rid := left(COALESCE(new_json->>'id', old_json->>'id'), 200);
+        SELECT * INTO old_json, new_json FROM ezlogs.prepare_row(old_json, new_json);
+        claims := ezlogs.request_claims();
+        cid := ezlogs.request_correlation_id();
+        ready := true;
+      END IF;
+    END IF;
+  EXCEPTION WHEN others THEN
+    RAISE WARNING '[ezlogs] capture on storage.objects failed (write continues): %', SQLERRM;
+    mode := NULL;
+    ready := false;
+  END;
+  PERFORM ezlogs.write_capture(mode, 'storage', 'objects', TG_OP, ARRAY[old_json], ARRAY[new_json], CASE WHEN ready THEN ARRAY[rid] END,
+                               claims, cid);
   RETURN NULL;
 END;
 $$;
@@ -1129,11 +1455,13 @@ $$;
 -- What a table's capture triggers were built from: its columns and their types, its key, the
 -- columns left out or naming its rows, and the rules version. Stored as the triggers' last
 -- argument, so a schema change (even on a host without event triggers) re-attaches the table.
-CREATE OR REPLACE FUNCTION ezlogs.table_signature(target regclass) RETURNS text
+-- Not the EZLogs version (1.6.3): an upgrade replaces the capture functions' bodies, never the
+-- triggers, so it takes no lock on the app's tables (ezlogs.attach).
+CREATE OR REPLACE FUNCTION ezlogs.table_shape(target regclass) RETURNS text
   LANGUAGE sql STABLE
   SET search_path = ezlogs, pg_temp
 AS $$
-  SELECT md5(concat_ws('|', ezlogs.version(), ezlogs.patterns_version(),
+  SELECT concat_ws('|', ezlogs.patterns_version(),
     (SELECT relname FROM pg_class WHERE oid = target),   -- a renamed table is recorded under its new name
     (SELECT string_agg(a.attnum || ':' || a.attname || ':' || a.atttypid, ',' ORDER BY a.attnum)
        FROM pg_attribute a WHERE a.attrelid = target AND a.attnum > 0 AND NOT a.attisdropped),
@@ -1141,8 +1469,31 @@ AS $$
     (SELECT string_agg(c.condeferrable::text, ',') FROM pg_constraint c WHERE c.conrelid = target AND c.contype = 'p'),
     (SELECT columns::text FROM ezlogs.ignored_columns WHERE table_oid = target),
     (SELECT column_name FROM ezlogs.record_names WHERE table_oid = target),
-    (SELECT 'inherits' WHERE ezlogs.in_inheritance(target))))
+    (SELECT 'inherits' WHERE ezlogs.in_inheritance(target)))
 $$;
+
+CREATE OR REPLACE FUNCTION ezlogs.table_signature(target regclass) RETURNS text
+  LANGUAGE sql STABLE
+  SET search_path = ezlogs, pg_temp
+AS $$ SELECT md5(ezlogs.table_shape(target)) $$;
+
+-- The signature 1.6.2 stored (its version in front). A trigger carrying it is current too, so
+-- upgrading from 1.6.2 re-attaches no table either.
+CREATE OR REPLACE FUNCTION ezlogs.signature_1_6_2(target regclass) RETURNS text
+  LANGUAGE sql STABLE
+  SET search_path = ezlogs, pg_temp
+AS $$ SELECT md5('1.6.2|' || ezlogs.table_shape(target)) $$;
+
+CREATE OR REPLACE FUNCTION ezlogs.signature_current(sig text, target regclass) RETURNS boolean
+  LANGUAGE sql STABLE
+  SET search_path = ezlogs, pg_temp
+AS $$ SELECT sig IN (ezlogs.table_signature(target), ezlogs.signature_1_6_2(target)) $$;
+
+-- A trigger's arguments as pg_trigger.tgargs stores them.
+CREATE OR REPLACE FUNCTION ezlogs.trigger_args(argv text[]) RETURNS bytea
+  LANGUAGE sql IMMUTABLE
+  SET search_path = ezlogs, pg_temp
+AS $$ SELECT string_agg(convert_to(a, 'UTF8') || '\x00'::bytea, ''::bytea ORDER BY n) FROM unnest(argv) WITH ORDINALITY AS u(a, n) $$;
 
 -- A column's name as EZLogs' server compares it (lowercase, no underscores), and the table's
 -- `<record>number` column in that form: the same rules as EventIngest::PostgresRows#singular_norm.
@@ -1299,13 +1650,24 @@ BEGIN
   keep := array_append(array_remove(keep, pk), pk);
 
   sig := ezlogs.table_signature(target);
-  -- Already attached by this version for these columns: leave it (no lock, no catalog churn).
+  -- Already attached for these columns: leave the triggers (no lock, no catalog churn), and give a
+  -- capture function made by another version today's body (CREATE OR REPLACE locks no table).
   IF (SELECT count(*) FROM pg_trigger t JOIN pg_proc f ON f.oid = t.tgfoid
        WHERE t.tgrelid = target AND t.tgparentid = 0
          AND t.tgname IN ('ezlogs_capture_ins', 'ezlogs_capture_upd', 'ezlogs_capture_del')
          AND f.pronamespace = 'ezlogs'::regnamespace AND f.proname ~ '^cap_[0-9]+_(ins|upd|del)_[0-9a-f]{8}$'
-         AND t.tgargs = convert_to(sig, 'UTF8') || '\x00'::bytea) = 3
+         AND t.tgnargs = 1 AND ezlogs.signature_current(convert_from(rtrim(t.tgargs, '\x00'::bytea), 'UTF8'), target)) = 3
      AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'ezlogs_capture' AND tgrelid = target) THEN
+    FOR fname, op IN SELECT f.proname, CASE t.tgname WHEN 'ezlogs_capture_ins' THEN 'INSERT' WHEN 'ezlogs_capture_upd' THEN 'UPDATE' ELSE 'DELETE' END
+                       FROM pg_trigger t JOIN pg_proc f ON f.oid = t.tgfoid
+                      WHERE t.tgrelid = target AND t.tgparentid = 0 AND t.tgname LIKE 'ezlogs\_capture\_%'
+                        AND f.prosrc NOT LIKE '-- ezlogs capture ' || ezlogs.version() || E'\n%' LOOP
+      EXECUTE format('CREATE OR REPLACE FUNCTION ezlogs.%I() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER '
+                     'SET search_path = ezlogs, pg_temp AS %L', fname,
+                     ezlogs.capture_source(op, rel.relname, pk, pk_eq,
+                                           CASE op WHEN 'UPDATE' THEN COALESCE(sel_upd, format('%I', pk)) ELSE COALESCE(sel, format('%I', pk)) END,
+                                           jcols, keep, summary));
+    END LOOP;
     RETURN true;
   END IF;
 
@@ -1399,8 +1761,8 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_trigger t
               WHERE t.tgname = trig_name AND t.tgrelid = target
                 AND t.tgfoid = 'ezlogs.capture_row'::regproc
-                AND t.tgargs = (SELECT string_agg(convert_to(a, 'UTF8') || '\x00'::bytea, ''::bytea ORDER BY n)
-                                  FROM unnest(argv) WITH ORDINALITY AS u(a, n)))
+                AND t.tgargs IN (ezlogs.trigger_args(argv),   -- or as 1.6.2 attached it (ezlogs.signature_current)
+                                 ezlogs.trigger_args(argv[1:6] || ezlogs.signature_1_6_2(target))))
      AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname LIKE 'ezlogs\_capture%' AND tgname <> trig_name
                       AND tgrelid = target AND tgparentid = 0) THEN
     RETURN true;
@@ -1632,15 +1994,16 @@ AS $$
 $$;
 
 -- A table of people or of the accounts they belong to, by its name (whole, or its last word:
--- team_members), singular: the person and tenant nouns of the server's
--- Summary::Headline::CONTEXT_FK_SKIP (test/run.sh keeps the two lists the same), and `people`.
+-- team_members), singular: the person, tenant and person-role nouns (recipients, invitees,
+-- approvers, parents: 1.6.4). The server's RecordNameSnapshot::PEOPLE_TABLE_NOUNS is the same list
+-- (a server spec keeps them the same) and drops these names from any install, older ones too.
 CREATE OR REPLACE FUNCTION ezlogs.people_table(table_name text) RETURNS boolean
   LANGUAGE sql IMMUTABLE
   SET search_path = ezlogs, pg_temp
 AS $$
   SELECT EXISTS (SELECT 1 FROM unnest(ARRAY[table_name, regexp_replace(table_name, '^.*_', '')]) n
                   WHERE left(ezlogs.numbered_norm(n), -6)
-                        ~ '^(user|owner|author|creator|assignee|reporter|account|company|tenant|organization|org|team|workspace|member|customer|client|profile|person|contact|employee|people)$')
+                        ~ '^(user|owner|author|creator|assignee|reporter|account|company|tenant|organization|org|team|workspace|member|customer|client|profile|person|contact|employee|recipient|invitee|inviter|sender|approver|reviewer|requester|actor|parent|people)$')
 $$;
 
 -- Once per install (1.5.4), from the flush job after connect: the names of rows that existed before
@@ -1784,6 +2147,7 @@ BEGIN
     RETURN 0;
   END IF;
   PERFORM ezlogs.attach_platform();
+  PERFORM ezlogs.keep_tail();   -- an install that found the outbox busy (1.6.3)
   -- Once per install (1.5.4); its own block, so it never stops tables being attached.
   BEGIN
     PERFORM ezlogs.send_record_names();
@@ -1802,7 +2166,13 @@ BEGIN
       EXIT;
     END IF;
     BEGIN
-      IF ezlogs.attach_needed(t) AND ezlogs.attach(t) THEN n := n + 1; END IF;
+      -- Only a table this run now holds a lock on counts (its triggers were made again): a body-only
+      -- refresh after an upgrade (CREATE OR REPLACE, ezlogs.attach) locks nothing and is not limited.
+      IF ezlogs.attach_needed(t) AND ezlogs.attach(t)
+         AND EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'relation' AND relation = t
+                      AND mode IN ('ShareRowExclusiveLock', 'AccessExclusiveLock') AND granted) THEN
+        n := n + 1;
+      END IF;
     EXCEPTION WHEN others THEN
       -- A busy table (its lock not taken in 100 ms): tried again next run, 5 seconds later.
       pending := true;
@@ -1834,14 +2204,19 @@ END;
 $$;
 
 -- Whether a table's triggers are missing or out of date (a cheap catalog check, before attach
--- builds anything): no EZLogs trigger yet, or ones made by an older version.
+-- builds anything): no EZLogs trigger yet, ones made for another shape of the table, or a capture
+-- function made by another version (ezlogs.attach then replaces only its body).
 CREATE OR REPLACE FUNCTION ezlogs.attach_needed(target regclass) RETURNS boolean
   LANGUAGE sql STABLE
   SET search_path = ezlogs, pg_temp
 AS $$
   SELECT NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = target AND tgname LIKE 'ezlogs\_capture%')
       OR EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = target AND tgname LIKE 'ezlogs\_capture%'
-                  AND position(convert_to(ezlogs.table_signature(target), 'UTF8') in tgargs) = 0)
+                  AND position(convert_to(ezlogs.table_signature(target), 'UTF8') in tgargs) = 0
+                  AND position(convert_to(ezlogs.signature_1_6_2(target), 'UTF8') in tgargs) = 0)
+      OR EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_proc f ON f.oid = t.tgfoid
+                  WHERE t.tgrelid = target AND t.tgname LIKE 'ezlogs\_capture%' AND f.proname ~ '^cap_'
+                    AND f.prosrc NOT LIKE '-- ezlogs capture ' || ezlogs.version() || E'\n%')
 $$;
 
 -- Attach (or refresh) every table: through the flush job when pg_cron is there (10 tables per run,
@@ -2043,7 +2418,7 @@ BEGIN
     names := '{}'::jsonb;
   END LOOP;
   IF ids IS NULL THEN
-    -- The oldest row alone is over the limit (enqueue keeps rows under 41 KB, so only a row
+    -- The oldest row alone is over the limit (capture keeps rows under 41 KB, so only a row
     -- written by an older version can be): drop and count it rather than block everything.
     WITH gone AS (
       DELETE FROM ezlogs.outbox WHERE id = (SELECT id FROM ezlogs.outbox WHERE request_id IS NULL ORDER BY id LIMIT 1)
@@ -2129,36 +2504,59 @@ AS $$
 DECLARE
   st ezlogs.state%ROWTYPE;
 BEGIN
+  -- 1. The changes past the transaction's budget, one bulk row each (also in a SERIALIZABLE
+  --    transaction), in their own block, so nothing that fails in step 2 can undo them. Only at
+  --    commit (trigger depth 1): fired at once inside a capture (the app ran SET CONSTRAINTS ALL
+  --    IMMEDIATE), the counts are not final, and are never written (rows stay counted, not sent).
+  --    Writes only when something was counted, so it costs one subtransaction id only then.
+  BEGIN
+    IF pg_trigger_depth() = 1 THEN
+      PERFORM ezlogs.write_overflow();
+    END IF;
+  EXCEPTION
+    WHEN query_canceled THEN
+      RETURN NULL;
+    WHEN others THEN
+      RAISE WARNING '[ezlogs] recording the counted changes failed: %', SQLERRM;
+  END;
+  -- Fired again by a mark written after shipping (ezlogs.count_overflow): step 1 was the point.
   IF current_setting('ezlogs.shipped_tx', true) = txid_current()::text THEN
+    BEGIN
+      DELETE FROM ezlogs.tx_marks WHERE txid = txid_current();
+    EXCEPTION WHEN others THEN
+      NULL;   -- a leftover mark is cleared by the flush job within a minute
+    END;
     RETURN NULL;
   END IF;
   PERFORM set_config('ezlogs.shipped_tx', txid_current()::text, true);
-  DELETE FROM ezlogs.tx_marks WHERE txid = txid_current();
-  -- A SERIALIZABLE transaction would take on our reads as conflicts: leave its rows to the
-  -- next writer or the flush job.
-  IF current_setting('transaction_isolation') = 'serializable' THEN
-    RETURN NULL;
-  END IF;
-  SELECT * INTO st FROM ezlogs.state WHERE one FOR UPDATE SKIP LOCKED;
-  IF NOT FOUND OR st.connected_at IS NULL THEN
-    RETURN NULL;
-  END IF;
-  -- A capture failed in this transaction: re-attach tables on the next flush run.
-  IF current_setting('ezlogs.capture_failed', true) = '1' AND st.last_reconciled IS NOT NULL THEN
-    UPDATE ezlogs.state SET last_reconciled = NULL WHERE one;
-  END IF;
-  IF st.last_sent_at IS NULL OR st.last_sent_at < clock_timestamp() - interval '1 second' THEN
-    PERFORM ezlogs.send_batch();
-  END IF;
-  PERFORM ezlogs.ensure_flush_job();
+  -- 2. Shipping: one subtransaction id, once per transaction, at its commit.
+  BEGIN
+    DELETE FROM ezlogs.tx_marks WHERE txid = txid_current();
+    -- A SERIALIZABLE transaction would take on our reads as conflicts: leave its rows to the
+    -- next writer or the flush job.
+    IF current_setting('transaction_isolation') = 'serializable' THEN
+      RETURN NULL;
+    END IF;
+    SELECT * INTO st FROM ezlogs.state WHERE one FOR UPDATE SKIP LOCKED;
+    IF NOT FOUND OR st.connected_at IS NULL THEN
+      RETURN NULL;
+    END IF;
+    -- A capture failed in this transaction: re-attach tables on the next flush run.
+    IF current_setting('ezlogs.capture_failed', true) = '1' AND st.last_reconciled IS NOT NULL THEN
+      UPDATE ezlogs.state SET last_reconciled = NULL WHERE one;
+    END IF;
+    IF st.last_sent_at IS NULL OR st.last_sent_at < clock_timestamp() - interval '1 second' THEN
+      PERFORM ezlogs.send_batch();
+    END IF;
+    PERFORM ezlogs.ensure_flush_job();
+  EXCEPTION
+    WHEN query_canceled THEN
+      -- The app's own statement timeout firing during our part: give up our part, keep its commit.
+      RETURN NULL;
+    WHEN others THEN
+      RAISE WARNING '[ezlogs] ship at commit failed (rows stay queued): %', SQLERRM;
+  END;
   RETURN NULL;
-EXCEPTION
-  WHEN query_canceled THEN
-    -- The app's own statement timeout firing during our part: give up our part, keep its commit.
-    RETURN NULL;
-  WHEN others THEN
-    RAISE WARNING '[ezlogs] ship at commit failed (rows stay queued): %', SQLERRM;
-    RETURN NULL;
 END;
 $$;
 
@@ -2351,10 +2749,15 @@ BEGIN
   IF st.last_reconciled IS NULL OR st.last_reconciled < clock_timestamp() - interval '10 minutes' THEN
     -- The run history first: cron.job_run_details has no index on jobid, so this reads the whole
     -- table, and must not do it while this run holds the locks attaching takes.
+    -- By the command, never by the job that exists now: the job is unscheduled whenever the
+    -- outbox empties and scheduled again (a new jobid) on the next write, and unscheduling
+    -- keeps a job's history, so matching today's jobid left every earlier job's runs behind
+    -- (up to ~17,000 rows a day, enough to fill a Free-plan database over months). Batched.
     BEGIN
       DELETE FROM cron.job_run_details
-       WHERE jobid IN (SELECT jobid FROM cron.job WHERE jobname = 'ezlogs-flush')
-         AND end_time < now() - interval '1 hour';
+       WHERE runid IN (SELECT runid FROM cron.job_run_details
+                        WHERE command = 'SELECT ezlogs.flush()' AND end_time < now() - interval '1 hour'
+                        LIMIT 50000);
     EXCEPTION WHEN others THEN
       NULL;
     END;
@@ -2537,7 +2940,7 @@ BEGIN
 
   -- The job's run history first: that delete reads the whole table, before any app table is locked.
   BEGIN
-    DELETE FROM cron.job_run_details WHERE jobid IN (SELECT jobid FROM cron.job WHERE jobname = 'ezlogs-flush');
+    DELETE FROM cron.job_run_details WHERE command = 'SELECT ezlogs.flush()';   -- every past job's runs too
   EXCEPTION WHEN others THEN
     NULL;   -- no pg_cron, or no right to it: nothing of ours there
   END;

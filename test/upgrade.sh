@@ -10,7 +10,7 @@ HERE="$PWD"
 INSTALL="$HERE/../sql/install.sql"
 PORT="${RECEIVER_PORT:-8799}"
 # release => the commit that shipped it
-RELEASES="1.3.0:687e179c 1.3.1:23be4425 1.4.0:4c674101 1.5.0:b4981a45"
+RELEASES="1.3.0:687e179c 1.3.1:23be4425 1.4.0:4c674101 1.5.0:b4981a45 1.6.2:73fb71df"
 CURRENT="$(grep -m1 -E "FUNCTION ezlogs\.version\(\)" "$INSTALL" | grep -oE "[0-9]+\.[0-9]+\.[0-9]+")"
 [ -n "$CURRENT" ] || { echo "could not read the version from install.sql"; exit 1; }
 
@@ -81,7 +81,9 @@ import json
 refused = [p['body'] for p in map(json.loads, filter(str.strip, open('$LOG'))) if p['status'] == 503]
 assert any(str((r.get('new') or {}).get('name', '')).startswith('queued-') for p in refused for r in p['rows']), len(refused)"
 
+  TRIGGER_OIDS="$(q "select string_agg(oid::text, ',' order by oid) from pg_trigger where tgrelid = 'public.up_items'::regclass and tgname like 'ezlogs%'")"
   check "$CURRENT applies over $OLD" psql "$DB" -X -q -v ON_ERROR_STOP=1 -f "$INSTALL"
+  check "the outbox and tx_marks keep their empty pages after the upgrade (vacuum_truncate=false)" test "$(q "select count(*) from pg_class where oid in ('ezlogs.outbox'::regclass, 'ezlogs.tx_marks'::regclass) and 'vacuum_truncate=false' = any(reloptions)")" = 2
   point_at_receiver                         # the test's stand-in; a real install keeps app.ezlogs.io
   # The upgrade window: the table still has the old release's trigger until the flush job re-attaches it.
   writes during-1 during-2
@@ -92,6 +94,13 @@ assert any(str((r.get('new') or {}).get('name', '')).startswith('queued-') for p
   check "still connected, now $CURRENT" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='$CURRENT', s" "$(q 'select ezlogs.status()')"
   wait_until "[ \"\$(triggers)\" = ezlogs_capture_del,ezlogs_capture_ins,ezlogs_capture_upd ]" 30
   check "the table has today's capture only, never two at once" test "$(triggers)" = "ezlogs_capture_del,ezlogs_capture_ins,ezlogs_capture_upd"
+  if [ "$OLD" = 1.6.2 ]; then
+    # 1.6.3: an upgrade replaces the capture functions' bodies, never the triggers (no table lock).
+    bodies() { q "select bool_and(p.prosrc like '-- ezlogs capture $CURRENT' || chr(10) || '%') from pg_trigger t join pg_proc p on p.oid = t.tgfoid where t.tgrelid = 'public.up_items'::regclass and t.tgname like 'ezlogs%'"; }
+    wait_until "[ \"\$(bodies)\" = t ]" 30
+    check "from 1.6.2 the capture functions get today's bodies" test "$(bodies)" = t
+    check "and the triggers are the same ones (never dropped and made again)" test "$(q "select string_agg(oid::text, ',' order by oid) from pg_trigger where tgrelid = 'public.up_items'::regclass and tgname like 'ezlogs%'")" = "$TRIGGER_OIDS"
+  fi
 
   echo 202 > "$STATUS"
   # Speeds the test up: skips the old release's backoff (at most 10 minutes), which a real upgrade waits out.

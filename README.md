@@ -45,10 +45,10 @@ Lovable Cloud project, and the install enables them. Nothing is recorded until `
 
 | Where | What |
 |---|---|
-| every table in `public` | rows created, changed and deleted. A change carries what changed (before and after), plus the row's id and name columns. A statement over 100 rows (an import, a bulk update) is recorded as one bulk change: how many rows, and for an update of up to 10,000 rows which columns it set, with the value when every row got the same one. An update that changes primary keys is recorded as how many rows it changed. New tables are picked up automatically. |
+| every table in `public` | rows created, changed and deleted. A change carries what changed (before and after), plus the row's id and name columns. A statement over 100 rows (an import, a bulk update) is recorded as one bulk change: how many rows, and for an update of up to 10,000 rows which columns it set, with the value when every row got the same one. An update that changes primary keys is recorded as how many rows it changed. One transaction records at most 10 MB of rows one by one (at most 10,000 rows; the statement that crosses the limit is still recorded whole); past that, each table's further changes are one bulk change with their count: the rows written, less updates that wrote a row back exactly as it was. Changes counted after the app's own deferred triggers ran at commit are recorded too; under `SET CONSTRAINTS ALL IMMEDIATE` the counts are not recorded. New tables are picked up automatically. |
 | `auth.users` | sign-ups, sign-ins, email confirmations, account changes. Only a fixed list of columns is read: never password hashes, tokens or metadata. The phone is masked like any personal value (1.6.0, below). |
 | `storage.objects` | files uploaded, replaced and deleted: bucket, name, size, type and owner |
-| names of rows that already exist (1.5.4) | once, after `connect`: for each table another table points to by a foreign key (the classes bookings point to), its rows' id and the one column EZLogs names them by (see [Names for records](#names-for-records)), nothing else. Left out: a table with one row per sign-in account (a foreign key to `auth.users` on a column unique on its own: profiles, a `user_id UNIQUE`), one named like people or accounts (members, customers, team_members, companies, …), and one with a column for a person's name, email or phone. A name list can't recognise every table of people: leave any table out with `select ezlogs.untrack('public.<table>');`. At most 1,000 rows per table (the highest keys) and 10,000 in all. EZLogs keeps them only to name those rows, from that moment on, until you delete your EZLogs account (activity itself is deleted after the retention period): they are never actions. Re-running the install or `connect` never sends them again. |
+| names of rows that already exist (1.5.4) | once, after `connect`: for each table another table points to by a foreign key (the classes bookings point to), its rows' id and the one column EZLogs names them by (see [Names for records](#names-for-records)), nothing else. Left out: a table with one row per sign-in account (a foreign key to `auth.users` on a column unique on its own: profiles, a `user_id UNIQUE`), one named like people, their roles or accounts (members, customers, team_members, invitees, recipients, parents, companies, …), and one with a column for a person's name, email or phone. A name list can't recognise every table of people: leave any table out with `select ezlogs.untrack('public.<table>');`. At most 1,000 rows per table (the highest keys) and 10,000 in all. EZLogs keeps them only to name those rows, from that moment on, until you delete your EZLogs account (activity itself is deleted after the retention period): they are never actions. Re-running the install or `connect` never sends them again. |
 
 **Who did it** comes from the login Supabase already verified for the request. That is a
 signed-in user, an anonymous visitor, your server using the service key, or an AI connected
@@ -96,7 +96,8 @@ and an update that changed only them is not recorded.
   project runs nothing of ours and still pauses normally.
 - Disk use is bounded: at most 500,000 waiting rows, kept at most 7 days. Rows dropped for
   that are counted in `ezlogs.status()` and in EZLogs.
-- It can never fill your database: when the waiting rows pass 5% of the database (at least
+- It can never fill your database: one transaction adds at most 10 MB of recorded rows plus
+  one statement's (at most 100 rows; past that, only counts), and when the waiting rows pass 5% of the database (at least
   10 MB, at most 50 MB), recording pauses until they drain to half. Changes made meanwhile are not
   recorded, and EZLogs shows the pause on its install page. It also pauses after an hour of
   EZLogs refusing the key (revoked, or the plan stopped), and resumes once EZLogs accepts it
@@ -108,7 +109,13 @@ and an update that changed only them is not recorded.
 ## Safety
 
 - It never blocks or breaks a write. Every trigger catches its own errors, and a sign-up
-  works even if the outbox is broken.
+  works even if the outbox is broken. It never waits for EZLogs' own tables: while one is held
+  (a VACUUM FULL, pg_repack, an upgrade) that transaction's changes are not recorded (one warning),
+  and the write goes on at once. Vacuum never truncates them (`vacuum_truncate = false`), so it never
+  holds them. The part that can fail writes nothing, so it never uses a
+  subtransaction id: a transaction that writes thousands of rows never slows the rest of the
+  database (Postgres slows every session once one transaction holds more than 64). The only writes
+  are plain inserts into EZLogs' own tables, which fail only where your write fails too (disk full).
 - It records once per statement, not once per row: a table with a one-column primary key gets
   three statement triggers (insert, update, delete) and capture functions made for that table.
   An import of 100,000 rows adds milliseconds, not seconds. A table without a one-column key, and
@@ -122,7 +129,9 @@ and an update that changed only them is not recorded.
   of recording it once): a mass update of a large table needs temporary disk about the size of
   the rows it changes, twice.
 - Installing, upgrading and connecting never lock your tables for long: tables are attached by
-  the background job, 10 at a time, each waiting at most 100 ms for its lock.
+  the background job, 10 at a time, each waiting at most 100 ms for its lock. Since 1.6.3 an
+  upgrade only replaces EZLogs' own functions and takes no lock on your tables at all; a table is
+  attached again only when its own columns or key change.
 - Nothing is reachable through Supabase's HTTP API: everything lives in its own `ezlogs`
   schema, with no grants to `anon`, `authenticated` or `service_role`.
 - Data only goes to `app.ezlogs.io`. That address is part of the code, not a setting.
