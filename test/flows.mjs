@@ -48,6 +48,24 @@ if (step === "user-flow") {
 } else if (step === "service") {
   const admin = createClient(url, serviceKey, { auth: { persistSession: false } });
   out.service = (await admin.from("items").insert({ name: `server-${stamp}` })).status;
+} else if (step === "flood") {
+  // An app user who writes as much as one request may (10 MB in one transaction), to fill the outbox.
+  const sb = clientWithCorrelation(null);
+  const email = `mallory.${stamp}@example.com`;
+  const r = await sb.auth.signUp({ email, password: "Local-test-123!" });
+  out.userId = r.data.user?.id;
+  out.email = email;
+  // Requests of 100 rows each (more in one statement are recorded as one bulk row), values that don't compress.
+  const noise = () => Array.from(crypto.getRandomValues(new Uint8Array(1500)), (b) => b.toString(16).padStart(2, "0")).join("");
+  const statuses = [];
+  for (let n = 0; n < 5; n++) {
+    statuses.push((await sb.from("items").insert(Array.from({ length: 100 }, (_, i) => ({ name: `flood-${stamp}-${n}-${i}`, notes: noise() })))).status);
+  }
+  out.flood = statuses.every((s) => s === 201) ? 201 : statuses;
+} else if (step === "write-as") {
+  const sb = clientWithCorrelation(null);
+  out.signIn = (await sb.auth.signInWithPassword({ email: process.argv[3], password: "Local-test-123!" })).error?.message || "ok";
+  out.insert = (await sb.from("items").insert({ name: process.argv[4] })).status;
 } else if (step === "signup-only") {
   const sb = clientWithCorrelation(null);
   const r = await sb.auth.signUp({ email: `bob.${stamp}@example.com`, password: "Local-test-123!" });

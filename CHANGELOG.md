@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.7.2
+
+- **Nobody can switch recording off by filling the queue.** When the database's queue of changes waiting for
+  EZLogs passes its size limit (50 MB, or 10 MB on a small app), changes are no longer skipped: each one is
+  counted, with who made it, the table and how many rows, without the row's values. So a person who writes
+  large rows over and over to fill the queue is still recorded by name meanwhile. Sign-ups, sign-ins and files
+  stay recorded whole. Only at twice the limit is a change skipped, so the queue still never fills your database.
+  The queue's size is now estimated from rows across the whole queue, not only the newest, and writes that were
+  rolled back no longer count toward it.
+- **A table whose key is an enum is recorded statement by statement**, like any other table with a
+  one-column key, so its large writes stay fast. Old and new rows are now always paired by the key's own
+  equality (the one its unique index uses), never by another `=` someone declared for the same type. A key
+  with `INCLUDE` columns is a one-column key too.
+
 ## 1.7.1
 
 - **Connecting with another key sends the records' names again.** A database moved to another EZLogs company (or given

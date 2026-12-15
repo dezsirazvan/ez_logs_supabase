@@ -635,7 +635,11 @@ AS $$ SELECT EXISTS (SELECT 1 FROM ezlogs.state WHERE one AND capture_paused_at 
 
 -- Whether this capture records ('record'), and whether it is the transaction's first, which must
 -- mark the transaction ('mark+record'; 'mark' while capture is paused: the commit still wakes the
--- flush job, which resumes capture). 'skip': paused or never connected (1.5.3: a branch, a preview
+-- flush job, which resumes capture). While the outbox is over its size limit (1.7.2) the transaction
+-- records, but as if its budget were spent: every change is counted per table, operation and person
+-- (ezlogs.count_overflow), one small row each at commit, never its row images. So a person who fills
+-- the outbox (a request that writes 10 MB, many times) is still recorded by name meanwhile; capture
+-- stops altogether only once the outbox is full (twice its limit). 'skip': paused or never connected (1.5.3: a branch, a preview
 -- or a `db reset` that runs this file but never ezlogs.connect() records nothing, so nothing waits
 -- in the outbox that nobody ships). Later calls in a transaction read a transaction-local setting,
 -- never a table. Writes nothing: callers run it inside their exception block and the mark itself
@@ -652,6 +656,7 @@ DECLARE
   cached text := current_setting('ezlogs.tx', true);
   live   boolean;
   paused boolean;
+  counts boolean;
 BEGIN
   IF cached LIKE tx || ':%' THEN
     RETURN CASE WHEN cached = tx || ':record' THEN 'record' ELSE 'skip' END;
@@ -660,7 +665,9 @@ BEGIN
   -- changes are skipped, with one warning, never one per row of a large statement.
   BEGIN
     LOCK TABLE ezlogs.state IN ACCESS SHARE MODE NOWAIT;
-    SELECT connected_at IS NOT NULL, capture_paused_at IS NOT NULL INTO live, paused FROM ezlogs.state WHERE one;
+    SELECT connected_at IS NOT NULL, capture_paused_at IS NOT NULL,
+           capture_paused_reason LIKE 'the outbox reached its size limit%'
+      INTO live, paused, counts FROM ezlogs.state WHERE one;
     IF live IS TRUE THEN
       LOCK TABLE ezlogs.outbox, ezlogs.tx_marks IN ROW EXCLUSIVE MODE NOWAIT;
     END IF;
@@ -672,6 +679,11 @@ BEGIN
   IF live IS NOT TRUE THEN
     PERFORM set_config('ezlogs.tx', tx || ':off', true);
     RETURN 'skip';
+  END IF;
+  IF counts IS TRUE THEN
+    PERFORM set_config('ezlogs.tx_bytes', ezlogs.tx_budget()::text, true);
+    PERFORM set_config('ezlogs.counting', tx, true);
+    paused := false;
   END IF;
   PERFORM set_config('ezlogs.tx', tx || CASE WHEN paused THEN ':paused' ELSE ':record' END, true);
   RETURN CASE WHEN paused THEN 'mark' ELSE 'mark+record' END;
@@ -1018,7 +1030,13 @@ AS $$
 DECLARE
   m text := ezlogs.capture_mode();
 BEGIN
-  IF m LIKE '%record' AND COALESCE(NULLIF(current_setting('ezlogs.tx_bytes', true), '')::bigint, 0) >= ezlogs.tx_budget() THEN
+  -- While the outbox is over its limit (ezlogs.capture_mode) Auth's and Storage's rows stay whole: they
+  -- name their person from the row itself (a sign-up, a session, a file's owner), never from claims, and
+  -- Auth limits how fast they come. capture_mode set the spent bytes to one budget, so they have one budget
+  -- of their own (up to two in all); past it they are counted like any other (a bulk delete of files).
+  IF m LIKE '%record' AND COALESCE(NULLIF(current_setting('ezlogs.tx_bytes', true), '')::bigint, 0) >= ezlogs.tx_budget()
+     AND NOT (p_schema IN ('auth', 'storage') AND COALESCE(current_setting('ezlogs.counting', true), '') = txid_current()::text
+              AND COALESCE(NULLIF(current_setting('ezlogs.tx_bytes', true), '')::bigint, 0) < 2 * ezlogs.tx_budget()) THEN
     IF ezlogs.count_overflow(p_schema, p_table, p_op, CASE WHEN unchanged THEN 0 ELSE 1 END) OR m LIKE 'mark%' THEN
       RETURN 'mark';
     END IF;
@@ -1166,21 +1184,24 @@ $$;
 -- every row would add seconds to a very large statement (and to the app's statement timeout).
 CREATE OR REPLACE FUNCTION ezlogs.bulk_summary_max() RETURNS int LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT 10000 $$;
 
--- The equality operator of a type, schema-qualified (pgvector's and citext's live outside
--- pg_catalog, and capture runs with search_path = ezlogs); NULL when the type has none.
-CREATE OR REPLACE FUNCTION ezlogs.eq_op(typ oid) RETURNS text
+-- The equality of a primary key, schema-qualified (citext's and pgvector's live outside pg_catalog,
+-- and capture runs with search_path = ezlogs): the one its index's operator class defines (btree
+-- strategy 3), which is exactly what makes the key unique, so pairing an update's old and new rows
+-- by it pairs each row with itself. 1.7.2: it was looked up by the key's type, which missed an enum
+-- key (its "=" is declared on anyenum) and could pick any other "=" declared on that type. NULL
+-- when the class has none (the table is then captured row by row).
+DROP FUNCTION IF EXISTS ezlogs.eq_op(oid);
+CREATE OR REPLACE FUNCTION ezlogs.key_eq_op(opclass oid) RETURNS text
   LANGUAGE sql STABLE
   SET search_path = ezlogs, pg_temp
 AS $$
-  -- The type's own, else the one of a type it converts to without change (varchar uses text's).
-  SELECT format('OPERATOR(%I.=)', n.nspname)
-    FROM pg_operator o JOIN pg_namespace n ON n.oid = o.oprnamespace
-   WHERE o.oprname = '=' AND o.oprresult = 'boolean'::regtype
-     AND ((o.oprleft = typ AND o.oprright = typ)
-          OR (o.oprleft = o.oprright AND o.oprleft IN (SELECT casttarget FROM pg_cast
-                                                        WHERE castsource = typ AND castmethod = 'b' AND castcontext = 'i')))
-   ORDER BY o.oprleft = typ DESC, n.nspname = 'pg_catalog' DESC
-   LIMIT 1
+  SELECT format('OPERATOR(%I.%s)', n.nspname, o.oprname)
+    FROM pg_opclass c
+    JOIN pg_amop a ON a.amopfamily = c.opcfamily AND a.amopmethod = c.opcmethod AND a.amopstrategy = 3
+                  AND a.amoplefttype = c.opcintype AND a.amoprighttype = c.opcintype
+    JOIN pg_operator o ON o.oid = a.amopopr
+    JOIN pg_namespace n ON n.oid = o.oprnamespace
+   WHERE c.oid = opclass AND c.opcmethod = (SELECT oid FROM pg_am WHERE amname = 'btree')
 $$;
 
 -- Whether a column is unchanged between an update's old (o) and new (n) row, never converted to text
@@ -1246,7 +1267,7 @@ $$;
 -- connection, not once per statement. Every name and value is quoted here. Variables are always
 -- written fn.<name> and columns win any other clash (#variable_conflict use_column), so a column
 -- named like a variable (summary, claims, new, found) can't break it. pk_eq: the key type's
--- equality operator (ezlogs.eq_op).
+-- equality operator (ezlogs.key_eq_op).
 DROP FUNCTION IF EXISTS ezlogs.capture_source(text, text, text, text, text, text[], text[], text);
 CREATE OR REPLACE FUNCTION ezlogs.capture_source(op text, tbl text, pk text, pk_eq text, sel text, jcols text[], keep text[],
                                                  summary text, sel_old text DEFAULT NULL)
@@ -1635,7 +1656,6 @@ AS $$
 DECLARE
   rel      pg_class%ROWTYPE;
   pk       text;
-  pk_type  oid;
   pk_eq    text;
   jcols    text[];
   ignored  text[];
@@ -1672,12 +1692,10 @@ BEGIN
     RETURN false;
   END IF;
 
-  SELECT a.attname, CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END INTO pk, pk_type
-    FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
-    JOIN pg_type t ON t.oid = a.atttypid
-   WHERE i.indrelid = target AND i.indisprimary AND array_length(i.indkey, 1) = 1
+  SELECT a.attname, ezlogs.key_eq_op(i.indclass[0]) INTO pk, pk_eq
+    FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+   WHERE i.indrelid = target AND i.indisprimary AND i.indnkeyatts = 1
    LIMIT 1;
-  pk_eq := ezlogs.eq_op(pk_type);
   SELECT columns INTO ignored FROM ezlogs.ignored_columns WHERE table_oid = target;
   ignored := COALESCE(ignored, '{}');
 
@@ -2850,18 +2868,29 @@ BEGIN
     UPDATE ezlogs.state SET dropped_total = dropped_total + dropped WHERE one;
   END IF;
 
-  -- 3b. Never fill the database (1.5.0). The waiting rows' size, estimated from the newest 100
-  --     rows (index reads, constant time), against the cap measured at reconcile. Capture pauses
-  --     (rows are skipped, not queued) once the outbox's real size on disk (its indexes, large
-  --     values and empty space included, 1.7.0: the estimate alone could be half of it) is past the
-  --     cap and its rows over half of it (space a drained backlog left empty is reused first, so it
-  --     never keeps capture paused); and after an hour of refusals only a person can fix. It resumes
-  --     once the rows are under a quarter of the cap, or once EZLogs accepts again.
+  -- 3b. Never fill the database (1.5.0). The waiting rows' size, estimated from 100 rows spread
+  --     over the whole outbox (index reads, constant time; 1.7.2: the newest 100 alone, which a
+  --     burst of small rows made read as almost empty), against the cap measured at reconcile.
+  --     Past it the outbox is over its limit: once its real size on disk (its indexes, large values
+  --     and empty space included, 1.7.0: the estimate alone could be half of it) is past the cap and
+  --     its rows over half of it (space a drained backlog left empty is reused first, so it never
+  --     keeps capture paused), changes are only counted (ezlogs.capture_mode, 1.7.2); at twice the
+  --     cap the outbox is full and changes are skipped; and after an hour of refusals only a person
+  --     can fix. It resumes once the rows are under a quarter of the cap, or once EZLogs accepts again.
   SELECT * INTO st FROM ezlogs.state WHERE one;
-  SELECT COALESCE((SELECT max(id) - min(id) + 1 FROM ezlogs.outbox), 0)
-         * COALESCE((SELECT avg(pg_column_size(o.*)) FROM (SELECT * FROM ezlogs.outbox ORDER BY id DESC LIMIT 100) o), 0)
-    INTO waiting_bytes;
-  IF st.capture_paused_at IS NULL THEN
+  --     Ids a rolled-back transaction took leave gaps: each probe that finds no row counts as none, so
+  --     the estimate is the id span times the bytes found per probe (1.7.2), never gaps read as rows.
+  SELECT COALESCE((b.hi - b.lo + 1) * (SELECT COALESCE(sum(pg_column_size(o.*)), 0)::numeric / count(*)
+                                         FROM (SELECT DISTINCT b.lo + (b.hi - b.lo) * g / 99 AS pid FROM generate_series(0, 99) g) p
+                                         LEFT JOIN ezlogs.outbox o ON o.id = p.pid), 0)
+    INTO waiting_bytes
+    FROM (SELECT min(id) AS lo, max(id) AS hi FROM ezlogs.outbox) b;
+  IF st.capture_paused_reason LIKE 'the outbox reached its size limit%'
+     AND waiting_bytes > COALESCE(st.outbox_cap_bytes, 52428800) * 2
+     AND pg_total_relation_size('ezlogs.outbox') > COALESCE(st.outbox_cap_bytes, 52428800) * 2 THEN
+    UPDATE ezlogs.state SET capture_paused_at = clock_timestamp(),
+                            capture_paused_reason = 'the outbox is full (EZLogs could not keep up)' WHERE one;
+  ELSIF st.capture_paused_at IS NULL THEN
     IF waiting_bytes > COALESCE(st.outbox_cap_bytes, 52428800) / 2
        AND pg_total_relation_size('ezlogs.outbox') > COALESCE(st.outbox_cap_bytes, 52428800) THEN
       UPDATE ezlogs.state SET capture_paused_at = clock_timestamp(),
@@ -3149,7 +3178,7 @@ END;
 $$;
 
 -- The running version, defined once every function of it exists (see the note under Constants).
-CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.7.1' $$;
+CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.7.2' $$;
 
 -- Columns and indexes a later version added, for a database installed before it. Here, near the end
 -- (1.7.0): adding one locks its table (the outbox or the state, which every captured write uses)

@@ -74,7 +74,10 @@ assert a and a == b, (a, b)"
 echo "== setup: a small app (tables, RLS, a storage bucket)"
 q "select ezlogs.uninstall()" >/dev/null 2>&1
 psql "$DB" -X -q -v ON_ERROR_STOP=1 <<'SQL' || { echo "app setup failed"; exit 1; }
-DROP TABLE IF EXISTS public.items, public.feedback, public.later_table, public.pre_connect, public.api_tokens, public.wide, public.invoices, public.bills, public."order-items", public.docs15, public.bulk15, public.pairs15, public.vars15, public.keys15, public.orders15, public.purchases15, public.emb15, public.part15, public.pairs16, public.boxes, public.huge15, public.orphan15, public.schema_migrations_x, public.ar_internal_metadata, public.alias15, public.defer15, public.vc15, public.solo15, public.parent15, public.plain15, public.app_secrets15, public.stale15, public.big15, public.types15, public.ren16, public.inh16_child, public.inh16, public.inh17_child, public.inh17, public.bookings154, public.classes154, public.profiles154, public.contacts154, public.members, public.team_members, public.invitees, public.coach_bios154, public.athletes154, public.contacts16, public.phone_numbers, public.budget16, public.defer163, public.docs17, public.part17, public.wide17, public.bulk17 CASCADE;
+DROP TABLE IF EXISTS public.items, public.feedback, public.later_table, public.pre_connect, public.api_tokens, public.wide, public.invoices, public.bills, public."order-items", public.docs15, public.bulk15, public.pairs15, public.vars15, public.keys15, public.orders15, public.purchases15, public.emb15, public.part15, public.pairs16, public.boxes, public.huge15, public.orphan15, public.schema_migrations_x, public.ar_internal_metadata, public.alias15, public.defer15, public.vc15, public.solo15, public.parent15, public.plain15, public.app_secrets15, public.stale15, public.big15, public.types15, public.ren16, public.inh16_child, public.inh16, public.inh17_child, public.inh17, public.bookings154, public.classes154, public.profiles154, public.contacts154, public.members, public.team_members, public.invitees, public.coach_bios154, public.athletes154, public.contacts16, public.phone_numbers, public.budget16, public.defer163, public.docs17, public.part17, public.wide17, public.bulk17, public.tiers172 CASCADE;
+DROP OPERATOR IF EXISTS public.= (public.plan_tier, public.plan_tier);
+DROP FUNCTION IF EXISTS public.tier_eq_any(public.plan_tier, public.plan_tier);
+DROP TYPE IF EXISTS public.plan_tier;
 CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions;
 CREATE TABLE public.items (id bigserial PRIMARY KEY, name text UNIQUE NOT NULL, secret_token text,
                            settings jsonb, notes text, pairs jsonb[], created_by uuid DEFAULT auth.uid());
@@ -264,7 +267,7 @@ assert all(r['claims'].get('role')=='authenticated' and r['claims'].get('sub')==
 assert all(r.get('correlation_id')=='$CID' for r in f), [r.get('correlation_id') for r in f]"
 check "a faked Storage header outside Storage's own login changes nothing" test "$(q "select ezlogs.request_claims()->>'role' from (select set_config('request.jwt.claims', '{\"role\":\"service_role\"}', true), set_config('storage.operation', 'storage.object.delete_many', true), set_config('request.headers', '{\"authorization\":\"Bearer eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYXV0aGVudGljYXRlZCIsInN1YiI6ImZha2UifQ.x\"}', true)) s")" = "service_role"
 expect "every post names the install and the version" "
-assert all(p['version']=='1.7.1' and p['install_id'] and p['supabase_url']=='https://local-test.supabase.co' for p in posts)"
+assert all(p['version']=='1.7.2' and p['install_id'] and p['supabase_url']=='https://local-test.supabase.co' for p in posts)"
 check "the key travels only in the Authorization header" python3 -I -c "
 import json
 for l in open('$LOG'):
@@ -562,6 +565,13 @@ q "create table public.vc15 (code varchar(20) primary key, label text); grant al
 wait_until "[ \"\$(tracked public.vc15)\" = 1 ]" 10
 check "a varchar key keeps statement capture" test "$(q "select count(*) from pg_trigger where tgrelid='public.vc15'::regclass and tgname like 'ezlogs\\_capture\\_%'")" = 3
 q "insert into public.vc15 values ('A-1', 'first'); update public.vc15 set label = 'second'" >/dev/null
+# 1.7.2: an enum key pairs by its own equality (enum_ops' anyenum "="), even with another "=" declared on the type.
+q "create type public.plan_tier as enum ('free', 'pro'); create function public.tier_eq_any(public.plan_tier, public.plan_tier) returns boolean language sql immutable as 'select true'; create operator public.= (leftarg = public.plan_tier, rightarg = public.plan_tier, function = public.tier_eq_any)" >/dev/null
+q "create table public.tiers172 (tier public.plan_tier primary key, label text); grant all on public.tiers172 to service_role;" >/dev/null
+wait_until "[ \"\$(tracked public.tiers172)\" = 1 ]" 10
+check "1.7.2: an enum key keeps statement capture" test "$(q "select count(*) from pg_trigger where tgrelid='public.tiers172'::regclass and tgname like 'ezlogs\\_capture\\_%'")" = 3
+check "1.7.2: paired by the key index's equality, never another = on the type" test "$(q "select ezlogs.key_eq_op(indclass[0]) from pg_index where indrelid = 'public.tiers172'::regclass and indisprimary")" = 'OPERATOR(pg_catalog.=)'
+q "insert into public.tiers172 values ('free', 'Free'), ('pro', 'Pro'); update public.tiers172 set label = label || '!'" >/dev/null
 check "ignore_columns refuses a missing (NULL) name" bash -c "psql '$DB' -X -At -c \"select ezlogs.ignore_columns('public.vc15', ARRAY['label', NULL])\" 2>&1 | grep -q 'is missing (NULL)'"
 q "create table public.solo15 (id bigint primary key, note text); grant all on public.solo15 to service_role;" >/dev/null
 wait_until "[ \"\$(tracked public.solo15)\" = 1 ]" 10
@@ -580,6 +590,9 @@ assert [x['op'] for x in a]==['INSERT','UPDATE'] and a[0]['new']['s']=='sv' and 
 expect "a varchar key's changes arrive" "
 v=[r for r in rows if r['table']=='vc15']
 assert [x['op'] for x in v]==['INSERT','UPDATE'] and v[1]['new']['label']=='second' and v[1]['resource_id']=='A-1', v"
+expect "1.7.2: an enum-keyed update pairs each row with itself" "
+t=[r for r in rows if r['table']=='tiers172' and r['op']=='UPDATE']
+assert sorted((x['old']['label'], x['new']['label']) for x in t)==[('Free','Free!'),('Pro','Pro!')], t"
 expect "a row written to a table that became a partition is recorded once, under its parent" "
 p=[r for r in rows if (r.get('new') or {}).get('note')=='once']
 assert len(p)==1 and p[0]['table']=='parent15', p"
@@ -640,9 +653,9 @@ for i in $(seq 1 30); do echo "insert into public.items(name) values ('fill-$i-'
 q "update ezlogs.state set paused_until = null" >/dev/null
 wait_until "[ -n \"\$(q 'select capture_paused_at from ezlogs.state')\" ]" 20
 check "capture pauses past the cap, with the reason" test "$(q "select capture_paused_reason from ezlogs.state")" = "the outbox reached its size limit (EZLogs could not keep up)"
-BEFORE_PAUSED=$(q "select count(*) from ezlogs.outbox")
+BEFORE_PAUSED=$(q "select coalesce(max(id), 0) from ezlogs.outbox")
 check "the app writes while paused" q "insert into public.items(name) values ('while-paused')"
-check "and nothing is queued for it" test "$(q "select count(*) from ezlogs.outbox")" = "$BEFORE_PAUSED"
+check "1.7.2: and it is counted, one small row without the row's values" test "$(q "select count(*) || ':' || min(row_count) || ':' || bool_and(new_row is null and bulk = '{}') from ezlogs.outbox where id > $BEFORE_PAUSED")" = "1:1:true"
 check "status reports the pause" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['capture_paused'] and s['capture_paused']['reason'].startswith('the outbox'), s" "$(q 'select ezlogs.status()')"
 echo 202 > "$STATUS"
 q "update ezlogs.state set paused_until = null, failures = 0" >/dev/null
@@ -652,8 +665,49 @@ wait_until "[ \"\$(outbox)\" = 0 ]" 30
 q "update ezlogs.state set outbox_cap_bytes = 52428800" >/dev/null
 expect "posts sent while paused said so" "assert any((p.get('capture_paused') or {}).get('reason','').startswith('the outbox') for p in posts)"
 expect "the write made while paused was not recorded" "assert not any((r.get('new') or {}).get('name')=='while-paused' for r in rows)"
+
+echo "== 1.7.2: an app user who fills the outbox is still recorded, by name"
+echo 503 > "$STATUS"
+q "update ezlogs.state set paused_until = now() + interval '1 hour'" >/dev/null
+# Ids rolled-back transactions took are gaps, never rows: writes that roll back can't fill it.
+q "insert into public.items(name) values ('gap-floor')" >/dev/null
+for i in $(seq 1 40); do echo "begin; insert into public.items(name, notes) select 'gap-$i-' || g, md5(g::text) || repeat('g', 2000) from generate_series(1, 100) g; rollback;"; done | psql "$DB" -X -q
+q "insert into public.items(name) values ('gap-ceiling')" >/dev/null
+q "update ezlogs.state set outbox_cap_bytes = 200000, paused_until = null" >/dev/null; q "select ezlogs.flush()" >/dev/null
+check "1.7.2: ids rolled-back writes took are gaps, never read as a full outbox" test -z "$(q 'select capture_paused_at from ezlogs.state')"
+q "update ezlogs.state set outbox_cap_bytes = 52428800, paused_until = now() + interval '1 hour'" >/dev/null
+FLOOD="$(node flows.mjs flood)"
+check "a signed-in user writes 500 large rows, 100 per request" python3 -I -c "import json,sys; assert json.loads(sys.argv[1])['flood']==201, sys.argv[1]" "$FLOOD"
+MALLORY_ID="$(python3 -I -c "import json,sys; print(json.loads(sys.argv[1])['userId'])" "$FLOOD")"
+MALLORY="$(python3 -I -c "import json,sys; print(json.loads(sys.argv[1])['email'])" "$FLOOD")"
+q "update ezlogs.state set outbox_cap_bytes = 200000, paused_until = null" >/dev/null; q "select ezlogs.flush()" >/dev/null
+check "one request fills a small app's outbox past its limit" test "$(q "select capture_paused_reason from ezlogs.state")" = "the outbox reached its size limit (EZLogs could not keep up)"
+BEFORE_FLOOD=$(q "select max(id) from ezlogs.outbox")
+WROTE="$(node flows.mjs write-as "$MALLORY" while-counted)"
+check "the same user writes again meanwhile" python3 -I -c "import json,sys; assert json.loads(sys.argv[1])['insert']==201, sys.argv[1]" "$WROTE"
+check "and that write is counted under their name, without its values" test "$(q "select count(*) || ':' || min(row_count) || ':' || bool_and(claims->>'sub' = '$MALLORY_ID') || ':' || bool_and(new_row is null) from ezlogs.outbox where id > $BEFORE_FLOOD and table_name = 'items'")" = "1:1:true:true"
+SIGNED_UP="$(node flows.mjs signup-only)"
+SIGNED_UP_ID="$(python3 -I -c "import json,sys; print(json.loads(sys.argv[1])['userId'])" "$SIGNED_UP")"
+check "a sign-up meanwhile is recorded whole: Auth's rows name their person from the row" test "$(q "select count(*) from ezlogs.outbox where id > $BEFORE_FLOOD and schema_name = 'auth' and table_name = 'users' and op = 'INSERT' and resource_id = '$SIGNED_UP_ID' and new_row is not null and row_count is null")" = 1
+BEFORE_BULK=$(q "select max(id) from ezlogs.outbox")
+q "insert into auth.users (id, aud, role, email) select gen_random_uuid(), 'authenticated', 'authenticated', 'cnt-' || gen_random_uuid() || '@example.com' from generate_series(1, 20000)" >/dev/null
+check "but a bulk write to Auth meanwhile is counted past one budget of its own, never queued whole" test "$(q "select (count(*) filter (where row_count is null) between 1000 and 15000 and coalesce(sum(row_count), 0) > 0)::int from ezlogs.outbox where id > $BEFORE_BULK and schema_name = 'auth' and table_name = 'users'")" = 1
+q "delete from auth.users where email like 'cnt-%'" >/dev/null
+q "update ezlogs.state set outbox_cap_bytes = 1000, paused_until = now() + interval '1 hour'" >/dev/null; q "update ezlogs.state set paused_until = null" >/dev/null; q "select ezlogs.flush()" >/dev/null
+check "at twice the limit the outbox is full" test "$(q "select capture_paused_reason from ezlogs.state")" = "the outbox is full (EZLogs could not keep up)"
+BEFORE_FULL=$(q "select max(id) from ezlogs.outbox")
+check "the app still writes while it is full" q "insert into public.items(name) values ('while-full')"
+check "and only then is a change skipped" test "$(q "select count(*) from ezlogs.outbox where id > $BEFORE_FULL")" = 0
+echo 202 > "$STATUS"
+q "update ezlogs.state set outbox_cap_bytes = 52428800, paused_until = null, failures = 0" >/dev/null
+wait_until "[ -z \"\$(q 'select capture_paused_at from ezlogs.state')\" ]" 30
+check "it resumes once the outbox drains" test -z "$(q 'select capture_paused_at from ezlogs.state')"
+wait_until "[ \"\$(outbox)\" = 0 ]" 60
+expect "the counted write reached EZLogs with its person and count" "
+c=[r for r in rows if r['table']=='items' and r.get('row_count')==1 and (r.get('claims') or {}).get('sub')=='$MALLORY_ID']
+assert len(c)==1 and not c[0].get('new'), c"
 q "insert into public.items(name) values ('after-resume')" >/dev/null
-wait_until "[ \"\$(outbox)\" = 0 ]" 20
+wait_until "[ \"\$(outbox)\" = 0 ]" 60
 expect "writes are recorded again after it resumes" "assert any((r.get('new') or {}).get('name')=='after-resume' for r in rows)"
 
 echo "== 1.5.3: a renamed column, and an old-style INHERITS table"
@@ -1100,7 +1154,7 @@ q "update ezlogs.state set paused_until = null" >/dev/null; q "select ezlogs.flu
 check "an outbox big on disk but nearly empty does not pause capture" test -z "$(q 'select capture_paused_at from ezlogs.state')"
 q "update ezlogs.state set paused_until = now() + interval '1 hour'" >/dev/null
 for i in $(seq 1 30); do echo "insert into public.items(name) values ('fill17-$i-' || repeat('f', 900));"; done | psql "$DB" -X -q
-EST="(select coalesce((select max(id) - min(id) + 1 from ezlogs.outbox), 0) * coalesce((select avg(pg_column_size(o.*)) from (select * from ezlogs.outbox order by id desc limit 100) o), 0))"
+EST="(select coalesce((b.hi - b.lo + 1) * (select coalesce(sum(pg_column_size(o.*)), 0)::numeric / count(*) from (select distinct b.lo + (b.hi - b.lo) * g / 99 as pid from generate_series(0, 99) g) p left join ezlogs.outbox o on o.id = p.pid), 0) from (select min(id) lo, max(id) hi from ezlogs.outbox) b)"
 q "update ezlogs.state set outbox_cap_bytes = ($EST * 1.5)::bigint, paused_until = null" >/dev/null; q "select ezlogs.flush()" >/dev/null
 check "rows past half the cap on an outbox past the cap on disk pause it (before 1.7.0: only past the whole cap)" test "$(q "select capture_paused_reason from ezlogs.state")" = "the outbox reached its size limit (EZLogs could not keep up)"
 q "delete from ezlogs.outbox where id in (select id from ezlogs.outbox order by id limit 12); update ezlogs.state set paused_until = now() + interval '1 hour'" >/dev/null
@@ -1156,8 +1210,8 @@ wait_until "[ \"\$(outbox)\" = 0 ]" 30
 check "connecting again sends what waited" test "$(q "select (connected_at is not null)::text || ':' || (select count(*) from ezlogs.key_watch) from ezlogs.state"):$(outbox)" = "true:0:0"
 
 echo "== status and uninstall"
-check "connect says which version is running" bash -c "psql '$DB' -X -At -c \"select ezlogs.connect('$KEY')\" | grep -q '^Connected (EZLogs 1.7.1)\. Now recording changes to [0-9][0-9]* tables\?, '"
-check "status reports the connection" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='1.7.1' and s['waiting_rows']==0 and s['dropped_total']>=1, s" "$(q 'select ezlogs.status()')"
+check "connect says which version is running" bash -c "psql '$DB' -X -At -c \"select ezlogs.connect('$KEY')\" | grep -q '^Connected (EZLogs 1.7.2)\. Now recording changes to [0-9][0-9]* tables\?, '"
+check "status reports the connection" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='1.7.2' and s['waiting_rows']==0 and s['dropped_total']>=1, s" "$(q 'select ezlogs.status()')"
 check "the table created before connect is tracked since" test "$(tracked public.pre_connect)" = 1
 echo "== 1.5.5: Security Advisor, credential names, a busy table"
 check "every ezlogs function pins its search_path (Advisor lint function_search_path_mutable)" test "$(q "select count(*) from pg_proc where pronamespace = 'ezlogs'::regnamespace and not exists (select 1 from unnest(coalesce(proconfig, '{}')) c where c like 'search_path=%')")" = 0
