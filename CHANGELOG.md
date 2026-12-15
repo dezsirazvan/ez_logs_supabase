@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.7.3
+
+- **Tables without a one-column primary key record their inserts and deletes statement by statement.** A
+  join table (`team_members` keyed by `team_id` and `user_id`) or a table with no key at all used to record
+  every write row by row, which added one to three seconds to an insert or delete of 20,000 rows; it now
+  adds about what a one-column key adds. Their updates stay row by row, with both values: without a
+  one-column key only a row trigger knows which old row became which new one (moving a member to another
+  team), and EZLogs never guesses. Rows are still named by an `id` column when the table has one.
+- An update past a transaction's budget is counted on a table with a column named `nk` or `ok` too (that
+  count failed there, and the write went through uncounted).
+- **A row's name never carries a secret.** A row named by a json (or composite, or array) column, its key or
+  its `id`, read it whole, secret-named keys inside included (`{"n": 1, "token": "…"}`); it now drops them
+  as the row itself does. The sample ids of a bulk row are named the same way, and at most 200 characters each
+  (a very long id no longer made the bulk row too large to send).
+- A column whose type is a domain over a domain over json, jsonb, hstore or a composite type is treated as
+  json: its secret-named keys are dropped from rows and names (one level of domain was resolved before).
+- `select ezlogs.uninstall();` works on a database without pg_cron (it failed there before removing
+  anything).
+- On upgrade, the tables this changes get their triggers made again, a few per run, each locked for at most
+  100 ms. Every other table keeps its triggers: one with a one-column key, and one that stays row by row
+  (partitioned, INHERITS, a deferrable key).
+
 ## 1.7.2
 
 - **Nobody can switch recording off by filling the queue.** When the database's queue of changes waiting for

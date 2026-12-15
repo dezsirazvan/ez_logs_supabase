@@ -74,7 +74,8 @@ assert a and a == b, (a, b)"
 echo "== setup: a small app (tables, RLS, a storage bucket)"
 q "select ezlogs.uninstall()" >/dev/null 2>&1
 psql "$DB" -X -q -v ON_ERROR_STOP=1 <<'SQL' || { echo "app setup failed"; exit 1; }
-DROP TABLE IF EXISTS public.items, public.feedback, public.later_table, public.pre_connect, public.api_tokens, public.wide, public.invoices, public.bills, public."order-items", public.docs15, public.bulk15, public.pairs15, public.vars15, public.keys15, public.orders15, public.purchases15, public.emb15, public.part15, public.pairs16, public.boxes, public.huge15, public.orphan15, public.schema_migrations_x, public.ar_internal_metadata, public.alias15, public.defer15, public.vc15, public.solo15, public.parent15, public.plain15, public.app_secrets15, public.stale15, public.big15, public.types15, public.ren16, public.inh16_child, public.inh16, public.inh17_child, public.inh17, public.bookings154, public.classes154, public.profiles154, public.contacts154, public.members, public.team_members, public.invitees, public.coach_bios154, public.athletes154, public.contacts16, public.phone_numbers, public.budget16, public.defer163, public.docs17, public.part17, public.wide17, public.bulk17, public.tiers172 CASCADE;
+DROP TABLE IF EXISTS public.items, public.feedback, public.later_table, public.pre_connect, public.api_tokens, public.wide, public.invoices, public.bills, public."order-items", public.docs15, public.bulk15, public.pairs15, public.vars15, public.keys15, public.orders15, public.purchases15, public.emb15, public.part15, public.pairs16, public.boxes, public.huge15, public.orphan15, public.schema_migrations_x, public.ar_internal_metadata, public.alias15, public.defer15, public.vc15, public.solo15, public.parent15, public.plain15, public.app_secrets15, public.stale15, public.big15, public.types15, public.ren16, public.inh16_child, public.inh16, public.inh17_child, public.inh17, public.bookings154, public.classes154, public.profiles154, public.contacts154, public.members, public.team_members, public.invitees, public.coach_bios154, public.athletes154, public.contacts16, public.phone_numbers, public.budget16, public.defer163, public.docs17, public.part17, public.wide17, public.bulk17, public.tiers172, public.links173, public.log173, public.keys173, public.old173, public.part173, public.inh173, public.jid173, public.jpk173, public.tid173, public.dom173 CASCADE;
+DROP DOMAIN IF EXISTS public.doc173b, public.doc173;
 DROP OPERATOR IF EXISTS public.= (public.plan_tier, public.plan_tier);
 DROP FUNCTION IF EXISTS public.tier_eq_any(public.plan_tier, public.plan_tier);
 DROP TYPE IF EXISTS public.plan_tier;
@@ -267,7 +268,7 @@ assert all(r['claims'].get('role')=='authenticated' and r['claims'].get('sub')==
 assert all(r.get('correlation_id')=='$CID' for r in f), [r.get('correlation_id') for r in f]"
 check "a faked Storage header outside Storage's own login changes nothing" test "$(q "select ezlogs.request_claims()->>'role' from (select set_config('request.jwt.claims', '{\"role\":\"service_role\"}', true), set_config('storage.operation', 'storage.object.delete_many', true), set_config('request.headers', '{\"authorization\":\"Bearer eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYXV0aGVudGljYXRlZCIsInN1YiI6ImZha2UifQ.x\"}', true)) s")" = "service_role"
 expect "every post names the install and the version" "
-assert all(p['version']=='1.7.2' and p['install_id'] and p['supabase_url']=='https://local-test.supabase.co' for p in posts)"
+assert all(p['version']=='1.7.3' and p['install_id'] and p['supabase_url']=='https://local-test.supabase.co' for p in posts)"
 check "the key travels only in the Authorization header" python3 -I -c "
 import json
 for l in open('$LOG'):
@@ -436,15 +437,6 @@ b=json.dumps([r for r in rows if r['table']=='bulk15'])
 assert 'api_key' not in b and 'rotated' not in b and 'api_token' not in b, b[:300]"
 check "no transaction marks are left behind" test "$(q 'select count(*) from ezlogs.tx_marks')" = 0
 
-echo "== 1.5.0: a table without a one-column key keeps one trigger per row"
-q "create table public.pairs15 (a int, b int, note text, primary key (a, b)); grant all on public.pairs15 to service_role;" >/dev/null
-wait_until "[ \"\$(tracked public.pairs15)\" = 1 ]" 10
-check "it gets the row trigger" test "$(q "select tgname from pg_trigger where tgrelid='public.pairs15'::regclass and tgname like 'ezlogs%'")" = ezlogs_capture
-q "insert into public.pairs15 values (1, 2, 'x'); update public.pairs15 set note = 'y'" >/dev/null
-wait_until "[ \"\$(outbox)\" = 0 ]" 20
-expect "and its changes arrive" "
-p=[r for r in rows if r['table']=='pairs15']
-assert [r['op'] for r in p]==['INSERT','UPDATE'] and p[1]['new']['note']=='y', p"
 
 echo "== 1.5.0: a schema change on a host without event triggers"
 q "alter event trigger ezlogs_track_tables disable" >/dev/null
@@ -483,6 +475,120 @@ wait_until "[ \"\$(outbox)\" = 0 ]" 20
 expect "two rows whose keys moved are recorded as 2 rows updated, no values" "
 k=[r for r in rows if r['table']=='keys15' and r['op']=='UPDATE']
 assert len(k)==1 and k[0]['row_count']==2 and not k[0].get('new') and not k[0].get('old'), k"
+
+echo "== a table with a deferrable key keeps one trigger per row (the row path the tests below use)"
+q "create table public.pairs15 (a int, b int, note text, primary key (a, b) deferrable); grant all on public.pairs15 to service_role;" >/dev/null
+wait_until "[ \"\$(tracked public.pairs15)\" = 1 ]" 10
+check "it gets the row trigger" test "$(q "select tgname from pg_trigger where tgrelid='public.pairs15'::regclass and tgname like 'ezlogs%'")" = ezlogs_capture
+q "insert into public.pairs15 values (1, 2, 'x'); update public.pairs15 set note = 'y'" >/dev/null
+wait_until "[ \"\$(outbox)\" = 0 ]" 20
+expect "and its changes arrive" "
+p=[r for r in rows if r['table']=='pairs15']
+assert [r['op'] for r in p]==['INSERT','UPDATE'] and p[1]['new']['note']=='y', p"
+
+echo "== 1.7.3: a table with a two-column key: inserts and deletes once per statement, updates row by row"
+q "create table public.links173 (team_id int, user_id int, role text, note text, primary key (team_id, user_id)); grant all on public.links173 to service_role;" >/dev/null
+wait_until "[ \"\$(tracked public.links173)\" = 1 ]" 10
+check "1.7.3: statement triggers for inserts and deletes, a row trigger for updates" test "$(q "select string_agg(tgname || ':' || (tgtype & 1)::text, ',' order by tgname) from pg_trigger where tgrelid='public.links173'::regclass and tgname like 'ezlogs%'")" = "ezlogs_capture_del:0,ezlogs_capture_ins:0,ezlogs_capture_upd:1"
+q "insert into public.links173 values (1, 1, 'member', 'a'), (1, 2, 'member', 'b'), (2, 1, 'admin', 'c')" >/dev/null
+q "update public.links173 set role = 'owner' where team_id = 1 and user_id = 2" >/dev/null
+q "update public.links173 set team_id = 3 where team_id = 2 and user_id = 1" >/dev/null
+q "delete from public.links173 where team_id = 1 and user_id = 1" >/dev/null
+q "insert into public.links173 (team_id, user_id, role) select 9, g, 'member' from generate_series(1, 150) g" >/dev/null
+wait_until "[ \"\$(outbox)\" = 0 ]" 20
+expect "1.7.3: an update reads with both values, a member moved to another team too" "
+u=[r for r in rows if r['table']=='links173' and r['op']=='UPDATE']
+own=[r for r in u if (r['new'] or {}).get('role')=='owner']
+assert len(own)==1 and own[0]['old']['role']=='member' and own[0]['new']['user_id']==2, own
+moved=[r for r in u if (r['new'] or {}).get('team_id')==3]
+assert len(moved)==1 and moved[0]['old']['team_id']==2 and moved[0]['new']['user_id']==1 and not moved[0].get('row_count'), moved
+assert len(u)==2, u"
+expect "1.7.3: inserts and deletes arrive whole, without a resource id (no id column), and 150 rows are one bulk row" "
+l=[r for r in rows if r['table']=='links173']
+ins=[r for r in l if r['op']=='INSERT' and not r.get('row_count')]
+assert len(ins)==3 and all(r.get('resource_id') is None for r in ins), ins
+d=[r for r in l if r['op']=='DELETE']
+assert len(d)==1 and d[0]['old']=={'team_id':1,'user_id':1,'role':'member','note':'a'}, d
+b=[(r['op'], r['row_count']) for r in l if r.get('row_count')]
+assert b==[('INSERT',150)], b"
+
+echo "== 1.7.3: a table without a key: inserts and deletes once per statement, updates row by row"
+q "create table public.log173 (id bigint, title text, api_key text); grant all on public.log173 to service_role;" >/dev/null
+wait_until "[ \"\$(tracked public.log173)\" = 1 ]" 10
+check "1.7.3: statement triggers for inserts and deletes, a row trigger for updates" test "$(q "select string_agg(tgname || ':' || (tgtype & 1)::text, ',' order by tgname) from pg_trigger where tgrelid='public.log173'::regclass and tgname like 'ezlogs%'")" = "ezlogs_capture_del:0,ezlogs_capture_ins:0,ezlogs_capture_upd:1"
+check "1.7.3: and it is attached as it should be" test "$(q "select ezlogs.attach_needed('public.log173')")" = f
+q "insert into public.log173 values (7, 'first', 'secret-1'), (8, 'second', 'secret-2'); update public.log173 set title = 'changed' where id = 7; delete from public.log173 where id = 8" >/dev/null
+q "insert into public.log173 (id, title) select g, 'bulk' from generate_series(100, 249) g" >/dev/null
+wait_until "[ \"\$(outbox)\" = 0 ]" 20
+expect "1.7.3: rows named by their id column, never their secret column, the update paired by the row trigger" "
+l=[r for r in rows if r['table']=='log173']
+ins=sorted((r['resource_id'], r['new']['title']) for r in l if r['op']=='INSERT' and not r.get('row_count'))
+assert ins==[('7','first'),('8','second')], ins
+u=[r for r in l if r['op']=='UPDATE']
+assert len(u)==1 and u[0]['resource_id']=='7' and u[0]['old']['title']=='first' and u[0]['new']['title']=='changed', u
+d=[r for r in l if r['op']=='DELETE']
+assert len(d)==1 and d[0]['resource_id']=='8', d
+assert 'secret-' not in json.dumps(l) and 'api_key' not in json.dumps(l), 'secret sent'
+b=[r for r in l if r.get('row_count')]
+assert len(b)==1 and b[0]['op']=='INSERT' and b[0]['row_count']==150, b"
+q "alter table public.log173 add primary key (id)" >/dev/null
+wait_until "[ \"\$(q \"select count(*) from pg_trigger where tgrelid='public.log173'::regclass and tgname like 'ezlogs%' and tgfoid <> 'ezlogs.capture_row'::regproc\")\" = 3 ]" 10
+check "1.7.3: given a key, its updates move to the statement trigger" test "$(q "select count(*) from pg_trigger where tgrelid='public.log173'::regclass and tgfoid = 'ezlogs.capture_row'::regproc")" = 0
+
+echo "== 1.7.3: a row's name never carries a secret, and reads the same on every path"
+q "create table public.jid173 (id jsonb, note text); create table public.jpk173 (id jsonb primary key, note text);
+   create table public.tid173 (id text, note text);
+   create domain public.doc173 as jsonb; create domain public.doc173b as public.doc173;
+   create table public.dom173 (id public.doc173b, prefs public.doc173b);
+   grant all on public.jid173, public.jpk173, public.tid173, public.dom173 to service_role;" >/dev/null
+wait_until "[ \"\$(tracked public.jid173)\$(tracked public.jpk173)\$(tracked public.tid173)\$(tracked public.dom173)\" = 1111 ]" 10
+q "insert into public.jid173 values ('{\"n\": 1, \"token\": \"SECRET-TOK\"}', 'a'); update public.jid173 set note = 'b'; delete from public.jid173" >/dev/null
+q "insert into public.jid173 select jsonb_build_object('n', g, 'password', 'PW-' || g), 'bulk' from generate_series(1, 101) g" >/dev/null
+q "insert into public.jpk173 values ('{\"n\": 2, \"api_key\": \"SECRET-KEY\"}', 'a'); update public.jpk173 set note = 'b'" >/dev/null
+q "insert into public.tid173 select repeat('x', 5000) || g, 'big' from generate_series(1, 101) g" >/dev/null
+q "insert into public.dom173 values ('{\"n\": 3, \"password\": \"SECRET-DOM\"}', '{\"theme\": \"dark\", \"api_key\": \"SECRET-PREF\"}'); update public.dom173 set prefs = prefs || '{\"theme\": \"light\"}'" >/dev/null
+wait_until "[ \"\$(outbox)\" = 0 ]" 20
+expect "1.7.3: a json id names its row without its secret keys, the same on insert, update and delete (a domain over a domain over jsonb too)" "
+j=[r for r in rows if r['table']=='jid173' and not r.get('row_count')]
+assert sorted(r['op'] for r in j)==['DELETE','INSERT','UPDATE'] and len({r['resource_id'] for r in j})==1, j
+assert json.loads(j[0]['resource_id'])=={'n':1}, j[0]['resource_id']
+k=[r for r in rows if r['table']=='jpk173']
+assert len(k)==2 and all(json.loads(r['resource_id'])=={'n':2} for r in k), k
+d=[r for r in rows if r['table']=='dom173']
+assert len(d)==2 and all(json.loads(r['resource_id'])=={'n':3} for r in d), d
+all_=json.dumps([r for r in rows if r['table'] in ('jid173','jpk173','dom173')])
+assert 'SECRET-' not in all_ and 'PW-' not in all_, 'secret sent'"
+expect "1.7.3: a bulk row's sample ids are named the same way, at most 200 characters each" "
+b=[r for r in rows if r['table'] in ('jid173','tid173') and r.get('row_count')]
+assert len(b)==2, b
+s=[x for r in b for x in r['bulk']['sample_ids']]
+assert len(s)==10 and all(len(x)<=200 for x in s), [len(x) for x in s]"
+
+echo "== 1.7.3: a table without a key whose every column is secret stays row by row"
+q "create table public.keys173 (api_key text, password text); grant all on public.keys173 to service_role;" >/dev/null
+wait_until "[ \"\$(tracked public.keys173)\" = 1 ]" 10
+check "1.7.3: one row trigger" test "$(q "select string_agg(tgname, ',') from pg_trigger where tgrelid='public.keys173'::regclass and tgname like 'ezlogs%'")" = ezlogs_capture
+
+echo "== 1.7.3: a two-column key attached row by row by 1.7.2 moves its inserts and deletes to statement capture on upgrade"
+q "create table public.old173 (a int, b int, note text, primary key (a, b)); grant all on public.old173 to service_role;" >/dev/null
+wait_until "[ \"\$(tracked public.old173)\" = 1 ]" 10
+# What 1.7.2 left: one row trigger, signed with its shape (today's without the 1.7.3 'keys' part).
+q "alter event trigger ezlogs_track_tables disable; select ezlogs.detach('public.old173');
+   do \$\$ declare argv text[] := ezlogs.row_trigger_args('public.old173', NULL); begin
+     argv[7] := md5(left(ezlogs.table_shape('public.old173'), -5));
+     execute format('create trigger ezlogs_capture after insert or update or delete on public.old173 for each row execute function ezlogs.capture_row(%s)',
+                    (select string_agg(quote_literal(a), ', ' order by n) from unnest(argv) with ordinality as u(a, n)));
+   end \$\$; alter event trigger ezlogs_track_tables enable" >/dev/null
+check "1.7.3: the upgrade sees it out of date" test "$(q "select ezlogs.attach_needed('public.old173')")" = t
+q "select ezlogs.queue_reconcile()" >/dev/null
+wait_until "[ \"\$(q \"select ezlogs.attach_needed('public.old173')\")\" = f ]" 20
+check "1.7.3: and gives it the statement triggers for inserts and deletes" test "$(q "select string_agg(tgname || ':' || (tgtype & 1)::text, ',' order by tgname) from pg_trigger where tgrelid='public.old173'::regclass and tgname like 'ezlogs%'")" = "ezlogs_capture_del:0,ezlogs_capture_ins:0,ezlogs_capture_upd:1"
+check "1.7.3: a table with a one-column key keeps its 1.7.2 signature (no lock on upgrade)" test "$(q "select right(ezlogs.table_shape('public.keys15'), 5) <> '|keys'")" = t
+q "create table public.part173 (id bigint, d date, note text, primary key (id, d)) partition by range (d);
+   create table public.part173_a partition of public.part173 for values from ('2020-01-01') to ('2030-01-01');
+   create table public.inh173 (a int, b int, primary key (a, b)); create table public.inh173_child (c int) inherits (public.inh173)" >/dev/null
+check "1.7.3: so does one that stays row by row (a deferrable, partitioned or INHERITS table with a two-column key)" test "$(q "select bool_and(right(ezlogs.table_shape(t), 5) <> '|keys') from unnest(array['public.pairs15', 'public.part173', 'public.part173_a', 'public.inh173', 'public.inh173_child']::regclass[]) t")" = t
+q "drop table public.part173, public.inh173 cascade" >/dev/null
 
 echo "== 1.5.0: a renamed table is recorded under its new name"
 q "create table public.orders15 (id bigserial primary key, label text); grant all on public.orders15 to service_role;" >/dev/null
@@ -889,7 +995,8 @@ else
   echo "  skip (pg_stat_get_backend_subxact needs Postgres 16+; capture is the same code on 15)"
 fi
 echo "== 1.6.3: one transaction records at most 10,000 rows one by one, then counts"
-q "create table public.budget16 (id bigserial primary key, note text); grant all on public.budget16 to service_role;" >/dev/null
+# nk and ok: columns named like the aliases the over-budget update count reads its rows by.
+q "create table public.budget16 (id bigserial primary key, note text, nk int, ok int); grant all on public.budget16 to service_role;" >/dev/null
 wait_until "[ \"\$(tracked public.budget16)\" = 1 ]" 10
 q "update ezlogs.state set paused_until = now() + interval '5 minutes'" >/dev/null   # nothing ships while counted here
 # 120 statements of 99 rows (captured per statement), then updates past the budget: rows written back
@@ -1210,8 +1317,8 @@ wait_until "[ \"\$(outbox)\" = 0 ]" 30
 check "connecting again sends what waited" test "$(q "select (connected_at is not null)::text || ':' || (select count(*) from ezlogs.key_watch) from ezlogs.state"):$(outbox)" = "true:0:0"
 
 echo "== status and uninstall"
-check "connect says which version is running" bash -c "psql '$DB' -X -At -c \"select ezlogs.connect('$KEY')\" | grep -q '^Connected (EZLogs 1.7.2)\. Now recording changes to [0-9][0-9]* tables\?, '"
-check "status reports the connection" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='1.7.2' and s['waiting_rows']==0 and s['dropped_total']>=1, s" "$(q 'select ezlogs.status()')"
+check "connect says which version is running" bash -c "psql '$DB' -X -At -c \"select ezlogs.connect('$KEY')\" | grep -q '^Connected (EZLogs 1.7.3)\. Now recording changes to [0-9][0-9]* tables\?, '"
+check "status reports the connection" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='1.7.3' and s['waiting_rows']==0 and s['dropped_total']>=1, s" "$(q 'select ezlogs.status()')"
 check "the table created before connect is tracked since" test "$(tracked public.pre_connect)" = 1
 echo "== 1.5.5: Security Advisor, credential names, a busy table"
 check "every ezlogs function pins its search_path (Advisor lint function_search_path_mutable)" test "$(q "select count(*) from pg_proc where pronamespace = 'ezlogs'::regnamespace and not exists (select 1 from unnest(coalesce(proconfig, '{}')) c where c like 'search_path=%')")" = 0

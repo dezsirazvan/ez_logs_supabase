@@ -1262,22 +1262,43 @@ AS $$
   END
 $$;
 
+-- The expression naming a row (resource_id, and a bulk row's sample ids) in a capture function: the
+-- column col of the row alias, at most 200 characters. A json, composite or array column (nested) with its
+-- secret-named keys dropped first, as the row trigger drops them (ezlogs.capture_row); for a table
+-- without a one-column key (json_text) as json text, as its row trigger reads it (a timestamp reads
+-- the same on insert and update); a one-column key as text, as before 1.7.3.
+CREATE OR REPLACE FUNCTION ezlogs.row_name_expr(alias text, col text, nested boolean, json_text boolean) RETURNS text
+  LANGUAGE sql IMMUTABLE
+  SET search_path = ezlogs, pg_temp
+AS $$
+  SELECT CASE WHEN col IS NULL THEN 'NULL::text'   -- a table with nothing that names its rows
+              WHEN nested THEN format('left(ezlogs.strip_nested(to_jsonb(%I.%I), 1) #>> ''{}'', 200)', alias, col)
+              WHEN json_text THEN format('left(to_jsonb(%I.%I) #>> ''{}'', 200)', alias, col)
+              ELSE format('left(%I.%I::text, 200)', alias, col) END
+$$;
+
 -- The body of one table's capture function for one operation (ezlogs.attach creates it as
 -- ezlogs.cap_<table oid>_<ins|upd|del>_<suffix>). Static SQL, so Postgres plans it once per
 -- connection, not once per statement. Every name and value is quoted here. Variables are always
 -- written fn.<name> and columns win any other clash (#variable_conflict use_column), so a column
 -- named like a variable (summary, claims, new, found) can't break it. pk_eq: the key type's
--- equality operator (ezlogs.key_eq_op).
+-- equality operator (ezlogs.key_eq_op). pk NULL (1.7.3): a table without a one-column key, its
+-- inserts and deletes only (its updates stay row by row, ezlogs.attach); rid_col then names its
+-- rows (resource_id) as its row trigger does (ezlogs.capture_row: a column named id, as json text).
 DROP FUNCTION IF EXISTS ezlogs.capture_source(text, text, text, text, text, text[], text[], text);
+DROP FUNCTION IF EXISTS ezlogs.capture_source(text, text, text, text, text, text[], text[], text, text);
 CREATE OR REPLACE FUNCTION ezlogs.capture_source(op text, tbl text, pk text, pk_eq text, sel text, jcols text[], keep text[],
-                                                 summary text, sel_old text DEFAULT NULL)
+                                                 summary text, sel_old text DEFAULT NULL, rid_col text DEFAULT NULL)
   RETURNS text
   LANGUAGE plpgsql IMMUTABLE
   SET search_path = ezlogs, pg_temp
 AS $$
 DECLARE
   tr      text := CASE op WHEN 'DELETE' THEN 'o' ELSE 'n' END;   -- the transition table read
-  samples text := format('(SELECT jsonb_agg(x) FROM (SELECT t.%I::text AS x FROM %s t LIMIT 5) s)', pk, tr);
+  rc      text := COALESCE(pk, rid_col);
+  samples text := CASE WHEN rc IS NULL THEN 'NULL::jsonb'
+                       ELSE format('(SELECT jsonb_agg(x) FROM (SELECT %s AS x FROM %s t LIMIT 5) s)',
+                                   ezlogs.row_name_expr('t', rc, rc = ANY(jcols), pk IS NULL), tr) END;
   bulk    text;
   rows_q  text;
 BEGIN
@@ -1290,7 +1311,7 @@ BEGIN
       'IF EXISTS (SELECT 1 FROM n nk WHERE NOT EXISTS (SELECT 1 FROM o ok WHERE ok.%1$I %4$s nk.%1$I)) THEN '
       '  fn.summary := jsonb_build_object(''columns'', jsonb_build_object(%1$L, ''{"changed": true}''::jsonb), ''sample_ids'', %2$s); '
       'ELSE '
-      '  SELECT array_agg(d.old_out), array_agg(d.new_out), array_agg(left(nw.%1$I::text, 200)), '
+      '  SELECT array_agg(d.old_out), array_agg(d.new_out), array_agg(%8$s), '
       '         sum(greatest(1000, COALESCE(pg_column_size(d.old_out), 0) + pg_column_size(d.new_out))) INTO fn.olds, fn.news, fn.rids, fn.cost '
       '  %7$s '
       '  CROSS JOIN LATERAL ezlogs.diff_rows(ezlogs.finish_row(to_jsonb(od.*), %5$L::text[]), ezlogs.finish_row(to_jsonb(nw.*), %5$L::text[]), %6$L::text[]) d '
@@ -1302,7 +1323,8 @@ BEGIN
       CASE WHEN sel_old IS NULL
            THEN format('FROM (SELECT %1$s FROM n) nw JOIN (SELECT %1$s FROM o) od ON od.%2$I %3$s nw.%2$I', sel, pk, pk_eq)
            ELSE format('FROM n JOIN o ON o.%1$I %2$s n.%1$I CROSS JOIN LATERAL (SELECT %3$s) nw CROSS JOIN LATERAL (SELECT %4$s) od',
-                       pk, pk_eq, sel, sel_old) END);
+                       pk, pk_eq, sel, sel_old) END,
+      ezlogs.row_name_expr('nw', rc, rc = ANY(jcols), pk IS NULL));
     bulk := format(
       'IF fn.cnt <= ezlogs.bulk_summary_max() AND NOT EXISTS (SELECT nk.%1$I FROM n nk EXCEPT ALL SELECT ok.%1$I FROM o ok) THEN '
       '  SELECT jsonb_build_object(''columns'', %2$s, ''sample_ids'', %3$s) INTO fn.summary FROM n JOIN o ON o.%1$I %4$s n.%1$I; '
@@ -1313,10 +1335,14 @@ BEGIN
       pk, COALESCE(NULLIF(summary, ''), '''{}''::jsonb'), samples, pk_eq);
   ELSE
     bulk := format('fn.summary := jsonb_build_object(''sample_ids'', %s);', samples);
+    -- The row's name read from the transition table (in the recorded image a large value is replaced by
+    -- its size).
     rows_q := format(
-      'SELECT array_agg(NULL::jsonb), array_agg(r.j), array_agg(r.id), sum(greatest(1000, pg_column_size(r.j))) INTO %3$s, fn.rids, fn.cost '
-      'FROM (SELECT ezlogs.finish_row(to_jsonb(s.*), %1$L::text[]) AS j, left(s.%2$I::text, 200) AS id FROM (SELECT %4$s FROM %5$s) s) r;',
-      jcols, pk, CASE op WHEN 'DELETE' THEN 'fn.news, fn.olds' ELSE 'fn.olds, fn.news' END, sel, tr);
+      'SELECT array_agg(NULL::jsonb), array_agg(r.j), array_agg(r.id), sum(greatest(1000, pg_column_size(r.j))) INTO %2$s, fn.rids, fn.cost '
+      'FROM (SELECT ezlogs.finish_row(to_jsonb(s.*), %1$L::text[]) AS j, %3$s AS id FROM %5$s ezlogs_row CROSS JOIN LATERAL (SELECT %4$s) s) r;',
+      jcols, CASE op WHEN 'DELETE' THEN 'fn.news, fn.olds' ELSE 'fn.olds, fn.news' END,
+      ezlogs.row_name_expr('ezlogs_row', rc, rc = ANY(jcols), pk IS NULL),
+      sel, tr);
   END IF;
   -- The first line names the version that made it: ezlogs.attach_needed replaces an older body
   -- (CREATE OR REPLACE, no lock on the table), so an upgrade never re-attaches a table.
@@ -1385,7 +1411,7 @@ $body$, tr, bulk, rows_q, ezlogs.version(), tbl, op,
   -- What a statement past the budget counts: its rows, less (an update of at most
   -- bulk_summary_max() rows) the ones written back exactly as they were.
   CASE WHEN op = 'UPDATE'
-       THEN format('CASE WHEN fn.cnt <= ezlogs.bulk_summary_max() THEN fn.cnt - (SELECT count(*) FROM n nk JOIN o ok ON ok.%1$I %2$s nk.%1$I WHERE nk *= ok) ELSE fn.cnt END', pk, pk_eq)
+       THEN format('CASE WHEN fn.cnt <= ezlogs.bulk_summary_max() THEN fn.cnt - (SELECT count(*) FROM n nk JOIN o ok ON ok.%1$I %2$s nk.%1$I WHERE nk.* *= ok.*) ELSE fn.cnt END', pk, pk_eq)
        ELSE 'fn.cnt' END);
 END;
 $$;
@@ -1602,7 +1628,14 @@ AS $$
     (SELECT string_agg(c.condeferrable::text, ',') FROM pg_constraint c WHERE c.conrelid = target AND c.contype = 'p'),
     (SELECT columns::text FROM ezlogs.ignored_columns WHERE table_oid = target),
     (SELECT column_name FROM ezlogs.record_names WHERE table_oid = target),
-    (SELECT 'inherits' WHERE ezlogs.in_inheritance(target)))
+    (SELECT 'inherits' WHERE ezlogs.in_inheritance(target)),
+    -- 1.7.3: a table without a one-column key records its inserts and deletes once per statement now
+    -- (ezlogs.attach), so its triggers are made again once. Every other table keeps its signature, and
+    -- its triggers (no lock on upgrade): one with such a key, and one that stays row by row (partitioned
+    -- or a partition, INHERITS, a deferrable key; each already part of this shape).
+    (SELECT 'keys' WHERE NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = target AND i.indisprimary AND i.indnkeyatts = 1)
+                     AND (SELECT relkind <> 'p' AND NOT relispartition FROM pg_class WHERE oid = target) AND NOT ezlogs.in_inheritance(target)
+                     AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conrelid = target AND c.contype = 'p' AND c.condeferrable)))
 $$;
 
 CREATE OR REPLACE FUNCTION ezlogs.table_signature(target regclass) RETURNS text
@@ -1647,6 +1680,44 @@ AS $$
     FROM (SELECT ezlogs.name_norm(table_name) AS t) n
 $$;
 
+-- The type a column's values really are: a domain resolved to its base, through every level (a domain
+-- over a domain over jsonb is json, its secret-named keys dropped like any json column's; one level
+-- missed it before 1.7.3).
+CREATE OR REPLACE FUNCTION ezlogs.base_type(typ oid) RETURNS oid
+  LANGUAGE sql STABLE
+  SET search_path = ezlogs, pg_temp
+AS $$
+  WITH RECURSIVE b(oid, typtype, base) AS (
+    SELECT t.oid, t.typtype, t.typbasetype FROM pg_type t WHERE t.oid = typ
+    UNION ALL
+    SELECT t.oid, t.typtype, t.typbasetype FROM pg_type t JOIN b ON t.oid = b.base WHERE b.typtype = 'd')
+  SELECT oid FROM b WHERE typtype <> 'd'
+$$;
+
+-- The arguments of a table's row trigger (ezlogs.capture_row): its key column (or ''), the columns
+-- dropped from every row (secret-named ones and those a person left out), every column name in jsonb
+-- key order, the rules version, the table's name, its json columns and its signature.
+CREATE OR REPLACE FUNCTION ezlogs.row_trigger_args(target regclass, pk text) RETURNS text[]
+  LANGUAGE sql STABLE
+  SET search_path = ezlogs, pg_temp
+AS $$
+  SELECT ARRAY[COALESCE(pk, ''),
+               COALESCE(array_agg(a.attname::text) FILTER (
+                 WHERE ezlogs.is_sensitive_key(a.attname)
+                    OR a.attname = ANY(COALESCE((SELECT columns FROM ezlogs.ignored_columns WHERE table_oid = target), '{}'))), '{}')::text,
+               ARRAY(SELECT jsonb_object_keys(jsonb_object_agg(a.attname, NULL::int)))::text,
+               ezlogs.patterns_version(),
+               (SELECT relname::text FROM pg_class WHERE oid = target),
+               COALESCE(array_agg(a.attname::text) FILTER (
+                 WHERE NOT ezlogs.is_sensitive_key(a.attname)
+                   AND (bt.typname IN ('json', 'jsonb', 'hstore') OR bt.typtype = 'c' OR bt.typcategory = 'A')), '{}')::text,
+               ezlogs.table_signature(target)]
+    FROM pg_attribute a
+    JOIN pg_type t ON t.oid = a.atttypid
+    JOIN pg_type bt ON bt.oid = ezlogs.base_type(t.oid)
+   WHERE a.attrelid = target AND a.attnum > 0 AND NOT a.attisdropped
+$$;
+
 CREATE OR REPLACE FUNCTION ezlogs.attach(target regclass, by_person boolean DEFAULT false) RETURNS boolean
   LANGUAGE plpgsql
   SECURITY DEFINER
@@ -1668,6 +1739,9 @@ DECLARE
   keep     text[];
   summary  text;
   suffix   text;
+  rid_col  text;
+  ops      text[];
+  row_argv text[];
 BEGIN
   SELECT * INTO rel FROM pg_class WHERE oid = target;
   IF NOT FOUND THEN
@@ -1699,14 +1773,25 @@ BEGIN
   SELECT columns INTO ignored FROM ezlogs.ignored_columns WHERE table_oid = target;
   ignored := COALESCE(ignored, '{}');
 
-  -- One trigger per row, as before 1.5.0, for a table without a one-column key (an update's old
-  -- and new rows can't be paired) and for a partitioned table (a statement trigger on the parent
-  -- misses writes made to a partition directly; a row trigger is cloned onto every partition).
-  -- A deferrable key can be swapped within one statement (id = 3 - id), which would pair rows wrongly.
-  -- An INHERITS parent or child too (ezlogs.in_inheritance).
-  IF pk IS NULL OR pk_eq IS NULL OR ezlogs.is_sensitive_key(pk) OR rel.relkind = 'p' OR ezlogs.in_inheritance(target)
-     OR EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = target AND contype = 'p' AND condeferrable) THEN
+  -- One trigger per row, as before 1.5.0, for a partitioned table (a statement trigger on the parent
+  -- misses writes made to a partition directly; a row trigger is cloned onto every partition), an
+  -- INHERITS parent or child (ezlogs.in_inheritance), a deferrable key (it can be swapped within one
+  -- statement, id = 3 - id, which would pair rows wrongly), and a key whose equality is unknown or
+  -- that is named like a secret.
+  IF rel.relkind = 'p' OR ezlogs.in_inheritance(target)
+     OR EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = target AND contype = 'p' AND condeferrable)
+     OR (pk IS NOT NULL AND (pk_eq IS NULL OR ezlogs.is_sensitive_key(pk))) THEN
     RETURN ezlogs.attach_rows(target, rel, pk);
+  END IF;
+  -- 1.7.3: a table without a one-column key (a join table's (team_id, user_id), or no key at all)
+  -- records its inserts and deletes once per statement too: they pair nothing. Its updates stay row by
+  -- row, the only way to know which old row became which new one, so moving a member to another team
+  -- still reads with both values.
+  ops := CASE WHEN pk IS NULL THEN ARRAY['INSERT', 'DELETE'] ELSE ARRAY['INSERT', 'UPDATE', 'DELETE'] END;
+  -- What names such a table's row (resource_id), as its row trigger reads it: a column named id it records.
+  IF pk IS NULL THEN
+    rid_col := (SELECT 'id' FROM pg_attribute WHERE attrelid = target AND attname = 'id' AND attnum > 0
+                  AND NOT attisdropped AND NOT 'id' = ANY(ignored));
   END IF;
 
   -- The select list: each column EZLogs may record, large values replaced by their stored size.
@@ -1748,7 +1833,7 @@ BEGIN
     INTO sel, jcols, sel_upd, sel_old, summary
     FROM pg_attribute a
     JOIN pg_type t ON t.oid = a.atttypid
-    JOIN pg_type bt ON bt.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
+    JOIN pg_type bt ON bt.oid = ezlogs.base_type(t.oid)
    WHERE a.attrelid = target AND a.attnum > 0 AND NOT a.attisdropped
      AND NOT ezlogs.is_sensitive_key(a.attname) AND (a.attname = pk OR NOT a.attname = ANY(ignored));
 
@@ -1761,26 +1846,42 @@ BEGIN
      AND NOT a.attname = ANY(ignored)
      AND (a.attname = pk OR ezlogs.name_norm(a.attname) IN ('name', 'title', 'number', 'label', ezlogs.numbered_norm(rel.relname))
           OR a.attname = (SELECT column_name FROM ezlogs.record_names WHERE table_oid = target));
-  keep := array_append(array_remove(keep, pk), pk);
+  IF pk IS NOT NULL THEN
+    keep := array_append(array_remove(keep, pk), pk);
+  END IF;
+  -- A table without a one-column key whose every column is left out (secret-named or ignored): row by
+  -- row, as before.
+  IF sel IS NULL THEN
+    RETURN ezlogs.attach_rows(target, rel, pk);
+  END IF;
 
   sig := ezlogs.table_signature(target);
+  -- A table without a one-column key: its updates' row trigger, with the arguments it is made with.
+  IF pk IS NULL THEN
+    row_argv := ezlogs.row_trigger_args(target, NULL);
+  END IF;
   -- Already attached for these columns: leave the triggers (no lock, no catalog churn), and give a
   -- capture function made by another version today's body (CREATE OR REPLACE locks no table).
   IF (SELECT count(*) FROM pg_trigger t JOIN pg_proc f ON f.oid = t.tgfoid
        WHERE t.tgrelid = target AND t.tgparentid = 0
          AND t.tgname IN ('ezlogs_capture_ins', 'ezlogs_capture_upd', 'ezlogs_capture_del')
          AND f.pronamespace = 'ezlogs'::regnamespace AND f.proname ~ '^cap_[0-9]+_(ins|upd|del)_[0-9a-f]{8}$'
-         AND t.tgnargs = 1 AND ezlogs.signature_current(convert_from(rtrim(t.tgargs, '\x00'::bytea), 'UTF8'), target)) = 3
-     AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'ezlogs_capture' AND tgrelid = target) THEN
+         AND t.tgnargs = 1 AND ezlogs.signature_current(convert_from(rtrim(t.tgargs, '\x00'::bytea), 'UTF8'), target)) = cardinality(ops)
+     AND (row_argv IS NULL OR EXISTS (SELECT 1 FROM pg_trigger t
+                                       WHERE t.tgrelid = target AND t.tgparentid = 0 AND t.tgname = 'ezlogs_capture_upd'
+                                         AND t.tgfoid = 'ezlogs.capture_row'::regproc AND t.tgargs = ezlogs.trigger_args(row_argv)))
+     AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname IN ('ezlogs_capture', 'ezlogs_capture_part') AND tgrelid = target) THEN
+    -- Only the functions made for this table (cap_…): never ezlogs.capture_row, the update trigger of a
+    -- table without a one-column key.
     FOR fname, op IN SELECT f.proname, CASE t.tgname WHEN 'ezlogs_capture_ins' THEN 'INSERT' WHEN 'ezlogs_capture_upd' THEN 'UPDATE' ELSE 'DELETE' END
                        FROM pg_trigger t JOIN pg_proc f ON f.oid = t.tgfoid
                       WHERE t.tgrelid = target AND t.tgparentid = 0 AND t.tgname LIKE 'ezlogs\_capture\_%'
+                        AND f.pronamespace = 'ezlogs'::regnamespace AND f.proname ~ '^cap_'
                         AND f.prosrc NOT LIKE '-- ezlogs capture ' || ezlogs.version() || E'\n%' LOOP
       EXECUTE format('CREATE OR REPLACE FUNCTION ezlogs.%I() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER '
                      'SET search_path = ezlogs, pg_temp AS %L', fname,
-                     ezlogs.capture_source(op, rel.relname, pk, pk_eq,
-                                           CASE op WHEN 'UPDATE' THEN COALESCE(sel_upd, format('n.%I', pk)) ELSE COALESCE(sel, format('%I', pk)) END,
-                                           jcols, keep, summary, COALESCE(sel_old, format('o.%I', pk))));
+                     ezlogs.capture_source(op, rel.relname, pk, pk_eq, CASE op WHEN 'UPDATE' THEN sel_upd ELSE sel END,
+                                           jcols, keep, summary, sel_old, rid_col));
     END LOOP;
     RETURN true;
   END IF;
@@ -1789,13 +1890,12 @@ BEGIN
   -- Function names carry a fresh suffix, so they never collide with functions a restore brought
   -- back under another table's old oid.
   suffix := left(md5(sig || clock_timestamp()::text || random()::text), 8);
-  FOREACH op IN ARRAY ARRAY['INSERT', 'UPDATE', 'DELETE'] LOOP
+  FOREACH op IN ARRAY ops LOOP
     fname := format('cap_%s_%s_%s', target::oid, lower(left(op, 3)), suffix);
     EXECUTE format('CREATE FUNCTION ezlogs.%I() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER '
                    'SET search_path = ezlogs, pg_temp AS %L', fname,
-                   ezlogs.capture_source(op, rel.relname, pk, pk_eq,
-                                         CASE op WHEN 'UPDATE' THEN COALESCE(sel_upd, format('n.%I', pk)) ELSE COALESCE(sel, format('%I', pk)) END,
-                                         jcols, keep, summary, COALESCE(sel_old, format('o.%I', pk))));
+                   ezlogs.capture_source(op, rel.relname, pk, pk_eq, CASE op WHEN 'UPDATE' THEN sel_upd ELSE sel END,
+                                         jcols, keep, summary, sel_old, rid_col));
     EXECUTE format('REVOKE ALL ON FUNCTION ezlogs.%I() FROM PUBLIC', fname);
     EXECUTE format('CREATE TRIGGER %I AFTER %s ON %s REFERENCING %s FOR EACH STATEMENT EXECUTE FUNCTION ezlogs.%I(%L)',
                    'ezlogs_capture_' || lower(left(op, 3)), op, target,
@@ -1803,6 +1903,10 @@ BEGIN
                            ELSE 'OLD TABLE AS o NEW TABLE AS n' END,
                    fname, sig);
   END LOOP;
+  IF row_argv IS NOT NULL THEN
+    EXECUTE format('CREATE TRIGGER ezlogs_capture_upd AFTER UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION ezlogs.capture_row(%s)', target,
+                   (SELECT string_agg(quote_literal(a), ', ' ORDER BY n) FROM unnest(row_argv) WITH ORDINALITY AS u(a, n)));
+  END IF;
   RETURN true;
 END;
 $$;
@@ -1832,36 +1936,19 @@ BEGIN
 END;
 $$;
 
--- A table without a one-column key: one row trigger (ezlogs.capture_row), the 1.4.0 way.
+-- A table recorded row by row (ezlogs.capture_row): a partitioned table, an INHERITS parent or child,
+-- a deferrable key, a key whose equality is unknown or that is named like a secret, a table without a
+-- one-column key whose every column is left out (ezlogs.attach).
 CREATE OR REPLACE FUNCTION ezlogs.attach_rows(target regclass, rel pg_class, pk text) RETURNS boolean
   LANGUAGE plpgsql
   SECURITY DEFINER
   SET search_path = ezlogs, pg_temp
 AS $$
 DECLARE
-  secret text[];
-  cols   text[];
-  jcols  text[];
-  argv   text[];
+  argv      text[] := ezlogs.row_trigger_args(target, pk);
   trig_name text;
   part      regclass;
 BEGIN
-  -- Dropped from every row: secret-named columns and the ones a person left out (ignore_columns).
-  SELECT COALESCE(array_agg(a.attname::text) FILTER (
-           WHERE ezlogs.is_sensitive_key(a.attname)
-              OR a.attname = ANY(COALESCE((SELECT columns FROM ezlogs.ignored_columns WHERE table_oid = target), '{}'))), '{}'),
-         ARRAY(SELECT jsonb_object_keys(jsonb_object_agg(a.attname, NULL::int))),
-         COALESCE(array_agg(a.attname::text) FILTER (
-           WHERE NOT ezlogs.is_sensitive_key(a.attname)
-             AND (bt.typname IN ('json', 'jsonb', 'hstore') OR bt.typtype = 'c' OR bt.typcategory = 'A')), '{}')
-    INTO secret, cols, jcols
-    FROM pg_attribute a
-    JOIN pg_type t ON t.oid = a.atttypid
-    JOIN pg_type bt ON bt.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
-   WHERE a.attrelid = target AND a.attnum > 0 AND NOT a.attisdropped;
-
-  argv := ARRAY[COALESCE(pk, ''), secret::text, cols::text, ezlogs.patterns_version(), rel.relname, jcols::text,
-                ezlogs.table_signature(target)];
   -- A partitioned table's trigger is cloned onto every partition: its own name, so attaching a table
   -- that has its own capture as a partition never fails on a name clash.
   trig_name := CASE WHEN rel.relkind = 'p' THEN 'ezlogs_capture_part' ELSE 'ezlogs_capture' END;
@@ -2603,6 +2690,24 @@ BEGIN
 END;
 $$;
 
+-- Whether the flush job is scheduled. cron.job is read only once it is known to exist: in one
+-- expression (to_regclass(...) IS NOT NULL AND EXISTS (SELECT ... FROM cron.job)) Postgres resolves
+-- the table before it evaluates anything, so a database without pg_cron failed there (1.7.3).
+CREATE OR REPLACE FUNCTION ezlogs.flush_scheduled() RETURNS boolean
+  LANGUAGE plpgsql STABLE
+  SET search_path = ezlogs, pg_temp
+AS $$
+DECLARE
+  found boolean;
+BEGIN
+  IF to_regclass('cron.job') IS NULL THEN
+    RETURN false;
+  END IF;
+  EXECUTE 'SELECT EXISTS (SELECT 1 FROM cron.job WHERE jobname = ''ezlogs-flush'')' INTO found;
+  RETURN found;
+END;
+$$;
+
 -- The flush job exists only while rows wait or await confirmation. Scheduled only by the
 -- transaction holding the state row, so writers never wait on each other here.
 CREATE OR REPLACE FUNCTION ezlogs.ensure_flush_job() RETURNS void
@@ -2611,7 +2716,7 @@ CREATE OR REPLACE FUNCTION ezlogs.ensure_flush_job() RETURNS void
   SET search_path = ezlogs, pg_temp
 AS $$
 BEGIN
-  IF to_regclass('cron.job') IS NULL OR EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'ezlogs-flush') THEN
+  IF to_regclass('cron.job') IS NULL OR ezlogs.flush_scheduled() THEN
     RETURN;
   END IF;
   PERFORM cron.schedule('ezlogs-flush', '5 seconds', 'SELECT ezlogs.flush()');
@@ -2785,7 +2890,7 @@ BEGIN
            SET connected_at = NULL,
                last_error = 'The EZLogs key can''t be read in this database (a copy restored into another project, or the key was removed). Run select ezlogs.connect(''<key>''); again to connect it.'
          WHERE one;
-        IF to_regclass('cron.job') IS NOT NULL AND EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'ezlogs-flush') THEN
+        IF ezlogs.flush_scheduled() THEN
           PERFORM cron.unschedule('ezlogs-flush');
         END IF;
         RETURN;
@@ -3166,7 +3271,7 @@ BEGIN
     PERFORM ezlogs.detach(r.rel);
   END LOOP;
   DROP EVENT TRIGGER IF EXISTS ezlogs_track_tables;
-  IF to_regclass('cron.job') IS NOT NULL AND EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'ezlogs-flush') THEN
+  IF ezlogs.flush_scheduled() THEN
     PERFORM cron.unschedule('ezlogs-flush');
   END IF;
   DELETE FROM vault.secrets WHERE name = 'ezlogs_ingest_key';
@@ -3178,7 +3283,7 @@ END;
 $$;
 
 -- The running version, defined once every function of it exists (see the note under Constants).
-CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.7.2' $$;
+CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.7.3' $$;
 
 -- Columns and indexes a later version added, for a database installed before it. Here, near the end
 -- (1.7.0): adding one locks its table (the outbox or the state, which every captured write uses)

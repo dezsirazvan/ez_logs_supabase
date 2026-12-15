@@ -118,11 +118,14 @@ and an update that changed only them is not recorded.
   are plain inserts into EZLogs' own tables, which fail only where your write fails too (disk full).
 - It records once per statement, not once per row: a table with a one-column primary key gets
   three statement triggers (insert, update, delete) and capture functions made for that table.
-  An import of 100,000 rows adds milliseconds, not seconds. A table without a one-column key, and
-  a partitioned table (so writes made straight to a partition are seen), and a table with
-  old-style INHERITS parents or children (so a write through the parent records each row once,
-  under its own table) keep one trigger per row. A child table that is excluded, skipped by name
-  or outside `public` is not recorded through its INHERITS parent either.
+  An import of 100,000 rows adds milliseconds, not seconds. A table with a key of several columns,
+  or none, records its inserts and deletes the same way and its updates row by row (without a
+  one-column key, only a row trigger knows which old row became which new one). One trigger per
+  row stays for a partitioned table (so writes made straight to a partition are seen), a table
+  with old-style INHERITS parents or children (so a write through the parent records each row
+  once, under its own table), a deferrable key, and a key named like a secret. A child table that
+  is excluded, skipped by name or outside `public` is not recorded through its INHERITS parent
+  either.
 - A database that never ran `ezlogs.connect()` (a branch, a preview, a `db reset`) records
   nothing, so nothing waits there for a connection that never comes.
 - A statement over 100 rows keeps its rows in Postgres's temporary files until it ends (the price
