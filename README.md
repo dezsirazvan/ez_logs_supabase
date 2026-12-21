@@ -167,6 +167,15 @@ select ezlogs.ignore_columns('public.<table>', NULL);              -- send them 
 select ezlogs.uninstall();                 -- remove triggers, job, key and schema
 ```
 
+### Turn it off
+
+- **Now:** `select ezlogs.uninstall();` in the SQL editor. It removes EZLogs' triggers, job, key and `ezlogs`
+  schema at once (the changes not yet sent go with it); your data stays. Then revoke this app's keys on
+  EZLogs' **Install & keys** page, and ask your AI builder to "remove EZLogs" (the EZLogs section of
+  `AGENTS.md` tells it what: the browser module, its import and that section).
+- **Without the SQL editor at hand:** revoking the database key stops the sending at once (EZLogs refuses and
+  keeps nothing sent with it). Changes then wait in the database, up to its limits, until the uninstall.
+
 ### Names for records
 
 A row is named by its own `name`, `title`, `number` or `label` column (or `<table>_number`), the

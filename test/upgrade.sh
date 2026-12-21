@@ -15,7 +15,7 @@ HERE="$PWD"
 INSTALL="$HERE/../sql/install.sql"
 PORT="${RECEIVER_PORT:-8799}"
 # release => the commit that shipped it
-RELEASES="1.3.0:687e179c 1.3.1:23be4425 1.4.0:4c674101 1.5.0:b4981a45 1.6.2:73fb71df 1.6.4:438b256c 1.7.0:6681f164"
+RELEASES="1.3.0:687e179c 1.3.1:23be4425 1.4.0:4c674101 1.5.0:b4981a45 1.6.2:73fb71df 1.6.4:438b256c 1.7.0:6681f164 1.7.1:b34d477e 1.7.2:94e250c8 1.7.3:b6960a57"
 CURRENT="$(grep -m1 -E "FUNCTION ezlogs\.version\(\)" "$INSTALL" | grep -oE "[0-9]+\.[0-9]+\.[0-9]+")"
 [ -n "$CURRENT" ] || { echo "could not read the version from install.sql"; exit 1; }
 

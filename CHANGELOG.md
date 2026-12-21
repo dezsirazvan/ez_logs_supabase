@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.7.5
+
+- **A one-time code never leaves the database.** A table of one-time codes and links, by a word of its name
+  (Better Auth's `verification`, `verification_tokens`, `email_verifications`, `otp_codes`, `magic_links`) or a
+  table of codes named for signing in (`login_codes`, `sms_codes`, `two_factor_codes`), is recorded without
+  its `value`, `code` or `identifier` column, whatever it is called there: Better Auth keeps the emailed code
+  in `value` and a reset, magic-link or one-time token in `identifier`. The column never names a row or
+  serves as its id either. A business table of codes (`discount_codes`) keeps its `code`. Every captured
+  table is re-attached on the next reconcile (rules version p4); a table too busy to lock then keeps its
+  old capture until a later reconcile, and the EZLogs server masks the column at ingest meanwhile.
+
+## 1.7.4
+
+- A database that already has the ezlogs-nextjs triggers (`public.ezlogs_audit_log`) is still refused, and
+  the message now names the command that removes them whole: `npx ezlogs-nextjs@latest uninstall-triggers`
+  in the app's folder, or the SQL its `--print` prints, pasted into the SQL editor. The query it named before
+  removed the triggers but left their log table and functions behind.
+
 ## 1.7.3
 
 - **Tables without a one-column primary key record their inserts and deletes statement by statement.** A

@@ -93,8 +93,8 @@ DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'ezlogs_audit' AND NOT tgisinternal) THEN
     RAISE EXCEPTION '[ezlogs] this database already has the ezlogs-nextjs triggers (public.ezlogs_audit_log). '
-      'Remove them first: SELECT ezlogs_untrack(c.relname) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid '
-      'WHERE t.tgname = ''ezlogs_audit'';';
+      'Remove them first: in the app''s folder run npx ezlogs-nextjs@latest uninstall-triggers (it reads DATABASE_URL), '
+      'or paste the SQL that npx ezlogs-nextjs@latest uninstall-triggers --print prints here; then run this file again.';
   END IF;
 END $$;
 
@@ -317,9 +317,31 @@ AS $$
     FROM (SELECT lower(regexp_replace(k, '([a-z0-9])([A-Z])', '\1_\2', 'g')) AS s) AS words
 $$;
 
--- Bump whenever is_sensitive_key changes: triggers attached under another version fall back
+-- A table of one-time codes and links: by a word of its name ("verification", "email_verifications",
+-- "otp_codes", "magic_links"), or a table of codes named for signing in ("login_codes", "sms_codes",
+-- "two_factor_codes"). Its code column is a secret whatever it is called: Better Auth's "verification"
+-- keeps the emailed code in "value" and a reset, magic-link or one-time token in "identifier". Same rule
+-- and word split (acronyms, then camelCase) as ezlogs-nextjs (ezlogs_is_one_time_code_column), the Rails
+-- agent and the server (SensitiveFieldRedactor).
+CREATE OR REPLACE FUNCTION ezlogs.is_one_time_code_column(tbl text, k text) RETURNS boolean
+  LANGUAGE sql IMMUTABLE
+  SET search_path = ezlogs, pg_temp
+AS $$
+  SELECT COALESCE(
+           (t && ARRAY['verification', 'verifications', 'otp', 'otps', 'passcode', 'passcodes', 'magic']
+             OR (t[cardinality(t)] IN ('code', 'codes')
+                 AND t && ARRAY['login', 'signin', 'sign', 'sms', 'auth', 'email', 'phone', 'mfa', 'factor', 'time', 'verify']))
+           AND c[cardinality(c)] = ANY (ARRAY['value', 'code', 'identifier']),
+           false)
+    FROM (SELECT array_remove(regexp_split_to_array(lower(regexp_replace(regexp_replace(COALESCE(tbl, ''),
+                   '([A-Z]+)([A-Z][a-z])', '\1_\2', 'g'), '([a-z0-9])([A-Z])', '\1_\2', 'g')), '[^a-z0-9]+'), '') AS t,
+                 array_remove(regexp_split_to_array(lower(regexp_replace(regexp_replace(COALESCE(k, ''),
+                   '([A-Z]+)([A-Z][a-z])', '\1_\2', 'g'), '([a-z0-9])([A-Z])', '\1_\2', 'g')), '[^a-z0-9]+'), '') AS c) AS words
+$$;
+
+-- Bump whenever is_sensitive_key or is_one_time_code_column changes: triggers attached under another version fall back
 -- to checking every key and are re-attached by the next reconcile.
-CREATE OR REPLACE FUNCTION ezlogs.patterns_version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT 'p3' $$;
+CREATE OR REPLACE FUNCTION ezlogs.patterns_version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT 'p4' $$;
 
 CREATE OR REPLACE FUNCTION ezlogs.strip_sensitive(r jsonb) RETURNS jsonb
   LANGUAGE sql IMMUTABLE
@@ -1097,6 +1119,11 @@ BEGIN
           old_json := old_json - TG_ARGV[1]::text[];
           new_json := new_json - TG_ARGV[1]::text[];
         END IF;
+        -- And the code column of a table of one-time codes (a trigger attached before the rule knew it).
+        old_json := old_json - ARRAY(SELECT k FROM jsonb_object_keys(COALESCE(new_raw, old_raw)) AS k
+                                      WHERE ezlogs.is_one_time_code_column(tbl, k) OR ezlogs.is_one_time_code_column(TG_TABLE_NAME, k));
+        new_json := new_json - ARRAY(SELECT k FROM jsonb_object_keys(COALESCE(new_raw, old_raw)) AS k
+                                      WHERE ezlogs.is_one_time_code_column(tbl, k) OR ezlogs.is_one_time_code_column(TG_TABLE_NAME, k));
       END IF;
 
       IF TG_OP = 'UPDATE' THEN
@@ -1704,6 +1731,7 @@ AS $$
   SELECT ARRAY[COALESCE(pk, ''),
                COALESCE(array_agg(a.attname::text) FILTER (
                  WHERE ezlogs.is_sensitive_key(a.attname)
+                    OR ezlogs.is_one_time_code_column((SELECT relname::text FROM pg_class WHERE oid = target), a.attname)
                     OR a.attname = ANY(COALESCE((SELECT columns FROM ezlogs.ignored_columns WHERE table_oid = target), '{}'))), '{}')::text,
                ARRAY(SELECT jsonb_object_keys(jsonb_object_agg(a.attname, NULL::int)))::text,
                ezlogs.patterns_version(),
@@ -1780,7 +1808,7 @@ BEGIN
   -- that is named like a secret.
   IF rel.relkind = 'p' OR ezlogs.in_inheritance(target)
      OR EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = target AND contype = 'p' AND condeferrable)
-     OR (pk IS NOT NULL AND (pk_eq IS NULL OR ezlogs.is_sensitive_key(pk))) THEN
+     OR (pk IS NOT NULL AND (pk_eq IS NULL OR ezlogs.is_sensitive_key(pk) OR ezlogs.is_one_time_code_column(rel.relname, pk))) THEN
     RETURN ezlogs.attach_rows(target, rel, pk);
   END IF;
   -- 1.7.3: a table without a one-column key (a join table's (team_id, user_id), or no key at all)
@@ -1835,7 +1863,8 @@ BEGIN
     JOIN pg_type t ON t.oid = a.atttypid
     JOIN pg_type bt ON bt.oid = ezlogs.base_type(t.oid)
    WHERE a.attrelid = target AND a.attnum > 0 AND NOT a.attisdropped
-     AND NOT ezlogs.is_sensitive_key(a.attname) AND (a.attname = pk OR NOT a.attname = ANY(ignored));
+     AND NOT ezlogs.is_sensitive_key(a.attname) AND (a.attname = pk OR NOT a.attname = ANY(ignored))
+     AND NOT ezlogs.is_one_time_code_column((SELECT relname::text FROM pg_class WHERE oid = target), a.attname);
 
   -- What an update always carries besides its changes: the key, and the columns that name a row,
   -- matched as the server matches them (name, title, number, label, <record>_number, any case or
@@ -1843,6 +1872,7 @@ BEGIN
   SELECT array_agg(a.attname::text) INTO keep
     FROM pg_attribute a
    WHERE a.attrelid = target AND a.attnum > 0 AND NOT a.attisdropped AND NOT ezlogs.is_sensitive_key(a.attname)
+     AND NOT ezlogs.is_one_time_code_column(rel.relname, a.attname)
      AND NOT a.attname = ANY(ignored)
      AND (a.attname = pk OR ezlogs.name_norm(a.attname) IN ('name', 'title', 'number', 'label', ezlogs.numbered_norm(rel.relname))
           OR a.attname = (SELECT column_name FROM ezlogs.record_names WHERE table_oid = target));
@@ -2029,7 +2059,7 @@ BEGIN
   IF rel.relname !~ '^[A-Za-z_][A-Za-z0-9_$]{0,62}$' OR column_name !~ '^[A-Za-z_][A-Za-z0-9_$]{0,62}$' THEN
     RAISE EXCEPTION 'ezlogs.name_records: EZLogs names rows only by a plain table and column name (letters, digits and _)';
   END IF;
-  IF ezlogs.is_sensitive_key(column_name) THEN
+  IF ezlogs.is_sensitive_key(column_name) OR ezlogs.is_one_time_code_column(rel.relname, column_name) THEN
     RAISE EXCEPTION 'ezlogs.name_records: % is named like a secret, so EZLogs never receives it and it can''t name rows', column_name;
   END IF;
   IF ezlogs.is_personal_column(column_name, t::text) THEN
@@ -2267,7 +2297,7 @@ BEGIN
       SELECT a.attname INTO pk
         FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
        WHERE i.indrelid = t.rel AND i.indisprimary AND array_length(i.indkey, 1) = 1;
-      IF pk IS NULL OR ezlogs.is_sensitive_key(pk) THEN
+      IF pk IS NULL OR ezlogs.is_sensitive_key(pk) OR ezlogs.is_one_time_code_column(t.relname, pk) THEN
         INSERT INTO ezlogs.names_sent VALUES (t.rel, 0);
         CONTINUE;
       END IF;
@@ -2281,6 +2311,7 @@ BEGIN
         FROM pg_attribute a LEFT JOIN ezlogs.record_names r ON r.table_oid = t.rel
        WHERE a.attrelid = t.rel AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> pk
          AND NOT ezlogs.is_sensitive_key(a.attname)
+         AND NOT ezlogs.is_one_time_code_column(t.relname, a.attname)
          AND NOT ezlogs.is_personal_column(a.attname, t.relname)   -- a phone or an address never names a row (1.6.0)
          AND NOT a.attname = ANY(COALESCE((SELECT columns FROM ezlogs.ignored_columns WHERE table_oid = t.rel), '{}'))
          AND (ezlogs.name_norm(a.attname) IN ('name', 'title', 'number', 'label', ezlogs.numbered_norm(t.relname))
@@ -3283,7 +3314,7 @@ END;
 $$;
 
 -- The running version, defined once every function of it exists (see the note under Constants).
-CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.7.3' $$;
+CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.7.5' $$;
 
 -- Columns and indexes a later version added, for a database installed before it. Here, near the end
 -- (1.7.0): adding one locks its table (the outbox or the state, which every captured write uses)

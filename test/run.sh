@@ -138,6 +138,14 @@ SQL
 echo "== install"
 check "install applies cleanly" psql "$DB" -X -q -v ON_ERROR_STOP=1 -f "$INSTALL"
 check "re-applying (upgrade) is clean too" psql "$DB" -X -q -v ON_ERROR_STOP=1 -f "$INSTALL"
+# 1.7.4: a database that already has the ezlogs-nextjs triggers is refused (two shippers would send every
+# change twice), and told the command that removes them whole (their log table and functions too).
+REFUSED="$(psql "$DB" -X -q -v ON_ERROR_STOP=1 -c "create table public.next174 (id int)" \
+  -c "create function public.next174_fn() returns trigger language plpgsql as 'begin return null; end'" \
+  -c "create trigger ezlogs_audit after insert on public.next174 for each row execute function public.next174_fn()" \
+  -f "$INSTALL" 2>&1 >/dev/null)"
+q "drop table public.next174; drop function public.next174_fn()" >/dev/null
+check "1.7.4: the ezlogs-nextjs triggers are refused, naming uninstall-triggers" grep -q "already has the ezlogs-nextjs triggers.*npx ezlogs-nextjs@latest uninstall-triggers" <<< "$REFUSED"
 # 1.6.3: a vacuum never truncates the outbox's or tx_marks' empty tail (it would lock out capture).
 check "the outbox and tx_marks keep their empty pages (vacuum_truncate=false)" test "$(q "select count(*) from pg_class where oid in ('ezlogs.outbox'::regclass, 'ezlogs.tx_marks'::regclass) and 'vacuum_truncate=false' = any(reloptions)")" = 2
 q "create table public.pre_connect (id bigserial primary key, label text); insert into public.pre_connect(label) values ('before connect')" >/dev/null
@@ -268,7 +276,7 @@ assert all(r['claims'].get('role')=='authenticated' and r['claims'].get('sub')==
 assert all(r.get('correlation_id')=='$CID' for r in f), [r.get('correlation_id') for r in f]"
 check "a faked Storage header outside Storage's own login changes nothing" test "$(q "select ezlogs.request_claims()->>'role' from (select set_config('request.jwt.claims', '{\"role\":\"service_role\"}', true), set_config('storage.operation', 'storage.object.delete_many', true), set_config('request.headers', '{\"authorization\":\"Bearer eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYXV0aGVudGljYXRlZCIsInN1YiI6ImZha2UifQ.x\"}', true)) s")" = "service_role"
 expect "every post names the install and the version" "
-assert all(p['version']=='1.7.3' and p['install_id'] and p['supabase_url']=='https://local-test.supabase.co' for p in posts)"
+assert all(p['version']=='1.7.5' and p['install_id'] and p['supabase_url']=='https://local-test.supabase.co' for p in posts)"
 check "the key travels only in the Authorization header" python3 -I -c "
 import json
 for l in open('$LOG'):
@@ -310,6 +318,20 @@ assert r['notes'].endswith('bytes, not recorded]') and r['name']=='json-secrets'
 expect "secrets inside an array of json values are removed too" "
 r=[r for r in rows if (r.get('new') or {}).get('name')=='json-secrets'][0]['new']
 assert r['pairs']==[{'k':'v'}], r['pairs']"
+
+echo "== a one-time code never leaves the database (Better Auth keeps a reset token in identifier)"
+q "create table public.verification (id text primary key, identifier text, value text, \"expiresAt\" timestamptz)" >/dev/null
+q "insert into public.verification values ('v1', 'reset-password:Xk3tokenA', '278675:0', now())" >/dev/null
+q "create table public.\"OTPCode\" (id bigserial primary key, code text, label text)" >/dev/null
+q "insert into public.\"OTPCode\"(code, label) values ('482913', 'otp-row')" >/dev/null
+wait_until "[ \"\$(outbox)\" = 0 ]" 20
+expect "a one-time code table's code and token never leave, its other columns do" "
+v=[r for r in rows if r['table'] in ('verification', 'OTPCode')]
+assert len(v)==2, v
+s=json.dumps(v)
+assert 'Xk3token' not in s and '278675' not in s and '482913' not in s, s[:300]
+assert [r for r in v if r['table']=='verification'][0]['new'].get('expiresAt'), v"
+q "drop table public.verification, public.\"OTPCode\"" >/dev/null
 
 echo "== limits that keep every post under 64 KB (pg_net stalls on bigger bodies)"
 q "create table public.wide (id bigserial primary key, $(python3 -c "print(', '.join(f'c{i} text' for i in range(250)))"))" >/dev/null
@@ -1317,12 +1339,13 @@ wait_until "[ \"\$(outbox)\" = 0 ]" 30
 check "connecting again sends what waited" test "$(q "select (connected_at is not null)::text || ':' || (select count(*) from ezlogs.key_watch) from ezlogs.state"):$(outbox)" = "true:0:0"
 
 echo "== status and uninstall"
-check "connect says which version is running" bash -c "psql '$DB' -X -At -c \"select ezlogs.connect('$KEY')\" | grep -q '^Connected (EZLogs 1.7.3)\. Now recording changes to [0-9][0-9]* tables\?, '"
-check "status reports the connection" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='1.7.3' and s['waiting_rows']==0 and s['dropped_total']>=1, s" "$(q 'select ezlogs.status()')"
+check "connect says which version is running" bash -c "psql '$DB' -X -At -c \"select ezlogs.connect('$KEY')\" | grep -q '^Connected (EZLogs 1.7.5)\. Now recording changes to [0-9][0-9]* tables\?, '"
+check "status reports the connection" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='1.7.5' and s['waiting_rows']==0 and s['dropped_total']>=1, s" "$(q 'select ezlogs.status()')"
 check "the table created before connect is tracked since" test "$(tracked public.pre_connect)" = 1
 echo "== 1.5.5: Security Advisor, credential names, a busy table"
 check "every ezlogs function pins its search_path (Advisor lint function_search_path_mutable)" test "$(q "select count(*) from pg_proc where pronamespace = 'ezlogs'::regnamespace and not exists (select 1 from unnest(coalesce(proconfig, '{}')) c where c like 'search_path=%')")" = 0
 check "credential names are left out" test "$(q "select bool_and(ezlogs.is_sensitive_key(k)) from unnest(array['webhook_url','slackWebhookUrl','database_url','DATABASE_URL','connection_string','dsn','sentry_dsn','jwt','access_key','aws_access_key_id','license_key','seed_phrase','invite_code','magic_link']) k")" = t
+check "a one-time code table's code column is left out, a setting's value or a discount code is not" test "$(q "select ezlogs.is_one_time_code_column('verification','value') and ezlogs.is_one_time_code_column('verification','identifier') and ezlogs.is_one_time_code_column('otp_codes','code') and ezlogs.is_one_time_code_column('EmailVerifications','value') and ezlogs.is_one_time_code_column('login_codes','code') and ezlogs.is_one_time_code_column('OTPCode','code') and not ezlogs.is_one_time_code_column('verification','expiresAt') and not ezlogs.is_one_time_code_column('settings','value') and not ezlogs.is_one_time_code_column('discount_codes','code')")" = t
 check "ordinary names are still recorded" test "$(q "select bool_or(ezlogs.is_sensitive_key(k)) from unnest(array['key_results','cookies','webhooks','stripe_webhook_events','webhook_id','authorizations','title','status','sort_key','monkey','dsnap']) k")" = f
 psql "$DB" -X -q -c "begin; lock table public.items in access exclusive mode; select pg_sleep(6); commit;" >/dev/null 2>&1 &
 HOLDER=$!; sleep 1
