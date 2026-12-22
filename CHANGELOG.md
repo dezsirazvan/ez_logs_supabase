@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.7.6
+
+- **An account the app's server creates no longer reads as the person signing up.** Supabase Auth writes
+  every account on its own connection, without the caller's login, so the account's row alone can't tell
+  a person's sign-up from `auth.admin.createUser` or `inviteUserByEmail` in server code, an Edge Function or
+  the dashboard's "Add user": EZLogs read all of them as "Signed up" by the new person. A new account's row
+  now says who made it, from the entry Auth writes to `auth.audit_log_entries` in the same transaction (a
+  trigger there runs only while a new account waits for it, and reads the entry's action and actor id,
+  nothing else): `person` (the account itself is the actor: a sign-up by email, phone, one-time code, OAuth
+  or SSO, confirmed or not), `app` (`user_signedup` by the Admin API), `invite` (`user_invited`), or `unknown`
+  (no entry: an anonymous sign-in, `generateLink`, a row inserted by SQL, or a project that keeps its audit
+  log out of the database). EZLogs reads them as "Signed up" by the person, "Account created" by App server,
+  "Invited a user" by App server, and "Account created" by no one. The account's other changes in that
+  transaction (`email_confirm: true` confirming it at once) say the same, so they are the app's too.
+- A project with Auth's "Disable writing auth audit logs to project database" turned on (it is off by default)
+  has no entry to read: every new account there reads "Account created" with no one named. Less detail,
+  never a false sign-up. Noting who made an account never fails the sign-up or invitation: if it fails (the
+  outbox changed by hand, anything else), the account stays "unknown".
+
 ## 1.7.5
 
 - **A one-time code never leaves the database.** A table of one-time codes and links, by a word of its name

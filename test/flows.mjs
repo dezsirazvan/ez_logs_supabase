@@ -66,6 +66,20 @@ if (step === "user-flow") {
   const sb = clientWithCorrelation(null);
   out.signIn = (await sb.auth.signInWithPassword({ email: process.argv[3], password: "Local-test-123!" })).error?.message || "ok";
   out.insert = (await sb.from("items").insert({ name: process.argv[4] })).status;
+} else if (step === "accounts") {
+  // Accounts the app's server makes with the Admin API (a person's own sign-up: user-flow).
+  const admin = createClient(url, serviceKey, { auth: { persistSession: false } }).auth.admin;
+  const idOf = (r, key) => { out[key] = r.data?.user?.id; return r.error?.message || "ok"; };
+  out.admin = idOf(await admin.createUser({ email: `made.${stamp}@example.com`, password: "Local-test-123!" }), "adminId");
+  out.confirmed = idOf(await admin.createUser({ email: `ops.${stamp}@example.com`, password: "Local-test-123!", email_confirm: true }), "confirmedId");
+  // A real invitation: Auth sends its email to the stack's own mail catcher.
+  out.invite = idOf(await admin.inviteUserByEmail(`guest.${stamp}@example.com`), "inviteId");
+  out.link = idOf(await admin.generateLink({ type: "magiclink", email: `link.${stamp}@example.com` }), "linkId");
+} else if (step === "admin-only") {
+  const admin = createClient(url, serviceKey, { auth: { persistSession: false } }).auth.admin;
+  const r = await admin.createUser({ email: `made.${stamp}@example.com`, password: "Local-test-123!" });
+  out.created = r.error?.message || "ok";
+  out.userId = r.data?.user?.id;
 } else if (step === "signup-only") {
   const sb = clientWithCorrelation(null);
   const r = await sb.auth.signUp({ email: `bob.${stamp}@example.com`, password: "Local-test-123!" });

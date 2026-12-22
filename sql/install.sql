@@ -17,7 +17,8 @@
 -- What it does:
 --   * on every table in `public` (new tables are picked up): capture once per statement (three
 --     statement triggers and functions made for that table; a table without a one-column key has
---     one row trigger), on auth.users (sign-ups, sign-ins, account changes), on auth.sessions (a
+--     one row trigger), on auth.users (sign-ups, sign-ins, account changes; who made a new account from
+--     the entry Auth writes for it in auth.audit_log_entries, its action and actor only), on auth.sessions (a
 --     new session's id and user only) and on storage.objects (files), writing into ezlogs.outbox
 --     with sensitive and ignored columns removed (inside json too) and large values replaced by
 --     their size; an update carries what changed; a statement over 100 rows is one bulk row; one
@@ -1497,6 +1498,13 @@ BEGIN
       IF NOT (TG_OP = 'UPDATE' AND old_json = new_json) THEN
         rid := left(COALESCE(new_json->>'id', old_json->>'id'), 200);
         SELECT * INTO old_json, new_json FROM ezlogs.prepare_row(old_json, new_json);
+        -- Who made a new account (1.7.6): "unknown" until Auth's audit entry in the same transaction
+        -- says (ezlogs.capture_account_origin); a later change of it in that transaction says the same.
+        IF TG_OP = 'INSERT' THEN
+          new_json := new_json || '{"created_by": "unknown"}'::jsonb;
+        ELSIF TG_OP = 'UPDATE' AND split_part(current_setting('ezlogs.new_account', true), ' ', 2) = rid THEN
+          new_json := new_json || jsonb_build_object('created_by', split_part(current_setting('ezlogs.new_account', true), ' ', 3));
+        END IF;
         claims := ezlogs.request_claims();
         cid := ezlogs.request_correlation_id();
         ready := true;
@@ -1510,6 +1518,71 @@ BEGIN
   END;
   PERFORM ezlogs.write_capture(mode, 'auth', 'users', TG_OP, ARRAY[old_json], ARRAY[new_json], CASE WHEN ready THEN ARRAY[rid] END,
                                claims, cid);
+  -- The new account's outbox row, for its audit entry to complete (the sequence's value in this session: the row
+  -- write_capture just wrote; a stale one names another row, which the update's conditions then skip).
+  IF ready AND TG_OP = 'INSERT' AND mode LIKE '%record' THEN
+    BEGIN
+      PERFORM set_config('ezlogs.new_account', concat_ws(' ', currval('ezlogs.outbox_id_seq'), rid, 'unknown'), true);
+    EXCEPTION WHEN others THEN
+      NULL;   -- no outbox row (removed by hand): the account stays "unknown"
+    END;
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+-- Who made a new account, from the entry Supabase Auth writes to auth.audit_log_entries in the same
+-- transaction, after the account's row (1.7.6). Auth writes every account on its own connection, with no
+-- caller's claims, so the row alone can't tell a person signing up from the app's server creating them.
+-- The entry can: the account itself as its actor (a sign-up by email, phone, OTP, OAuth or SSO, confirmed
+-- or not) is the person; 'user_signedup' by another actor (the Admin API: auth.admin.createUser, the
+-- dashboard's "Add user") is the app; 'user_invited' is an invitation. No such entry (an anonymous
+-- sign-in, an admin generateLink, a row inserted by SQL, or a project that keeps its audit log out of the
+-- database) leaves "unknown", and EZLogs then names no one. Only the first entry that names the account
+-- counts. Reads the entry's action and actor id only.
+CREATE OR REPLACE FUNCTION ezlogs.capture_account_origin() RETURNS trigger
+  LANGUAGE plpgsql
+  SECURITY DEFINER
+  SET search_path = ezlogs, pg_temp
+  SET lock_timeout = '50ms'
+AS $$
+DECLARE
+  pending text[];
+  row_id  bigint;
+  origin  text;
+BEGIN
+  -- The capture contract (see ezlogs.write_capture): this block writes nothing.
+  BEGIN
+    pending := string_to_array(current_setting('ezlogs.new_account', true), ' ');
+    IF cardinality(pending) = 3 AND pending[3] = 'unknown' THEN
+      row_id := pending[1]::bigint;
+      IF NEW.payload->>'actor_id' = pending[2] THEN
+        origin := 'person';
+      ELSIF NEW.payload->'traits'->>'user_id' = pending[2] THEN
+        origin := CASE NEW.payload->>'action' WHEN 'user_signedup' THEN 'app' WHEN 'user_invited' THEN 'invite' END;
+      END IF;
+      IF origin IS NOT NULL THEN
+        PERFORM set_config('ezlogs.new_account', concat_ws(' ', pending[1], pending[2], origin), true);
+      END IF;
+    END IF;
+  EXCEPTION WHEN others THEN
+    RAISE WARNING '[ezlogs] reading who made an account failed (sign-up continues): %', SQLERRM;
+    origin := NULL;
+  END;
+  -- This transaction's own row, by its key (capture_mode already took the outbox's lock, and the function's
+  -- lock_timeout bounds any wait). Unlike a capture's writes, this one sits in its own exception block: it
+  -- runs at most once per new account (one subtransaction id, never 64), and an outbox removed or changed
+  -- by hand, or anything else that fails here, must never fail Auth's audit entry and with it the sign-up
+  -- or invitation. The account then stays "unknown".
+  IF origin IS NOT NULL THEN
+    BEGIN
+      UPDATE ezlogs.outbox SET new_row = new_row || jsonb_build_object('created_by', origin)
+       WHERE id = row_id AND schema_name = 'auth' AND table_name = 'users' AND op = 'INSERT'
+         AND resource_id = pending[2] AND request_id IS NULL;
+    EXCEPTION WHEN others THEN
+      RAISE WARNING '[ezlogs] noting who made an account failed (sign-up continues): %', SQLERRM;
+    END;
+  END IF;
   RETURN NULL;
 END;
 $$;
@@ -2205,6 +2278,19 @@ BEGIN
     END IF;
   EXCEPTION WHEN others THEN
     RAISE WARNING '[ezlogs] could not track auth.users now (retried later): %', SQLERRM;
+  END;
+  BEGIN
+    -- Only while a new account waits for its entry (the setting above): every other entry (sign-ins, token
+    -- refreshes) skips the function call.
+    IF to_regclass('auth.audit_log_entries') IS NOT NULL
+       AND has_table_privilege('auth.audit_log_entries', 'TRIGGER')
+       AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'ezlogs_capture' AND tgrelid = 'auth.audit_log_entries'::regclass) THEN
+      CREATE TRIGGER ezlogs_capture AFTER INSERT ON auth.audit_log_entries
+        FOR EACH ROW WHEN (current_setting('ezlogs.new_account', true) LIKE '% unknown')
+        EXECUTE FUNCTION ezlogs.capture_account_origin();
+    END IF;
+  EXCEPTION WHEN others THEN
+    RAISE WARNING '[ezlogs] could not read who made accounts now (retried later): %', SQLERRM;
   END;
   BEGIN
     IF to_regclass('storage.objects') IS NOT NULL
@@ -3314,7 +3400,7 @@ END;
 $$;
 
 -- The running version, defined once every function of it exists (see the note under Constants).
-CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.7.5' $$;
+CREATE OR REPLACE FUNCTION ezlogs.version() RETURNS text LANGUAGE sql IMMUTABLE SET search_path = ezlogs, pg_temp AS $$ SELECT '1.7.6' $$;
 
 -- Columns and indexes a later version added, for a database installed before it. Here, near the end
 -- (1.7.0): adding one locks its table (the outbox or the state, which every captured write uses)

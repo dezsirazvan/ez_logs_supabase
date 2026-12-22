@@ -18,7 +18,7 @@ LOG="$WORK/received.jsonl"; STATUS="$WORK/status"
 PASS=0; FAIL=0
 
 [ -d node_modules ] || npm install --silent
-$SB status >/dev/null 2>&1 || $SB start -x studio,imgproxy,inbucket,edge-runtime,logflare,vector,supavisor >/dev/null
+$SB status >/dev/null 2>&1 || $SB start -x studio,imgproxy,edge-runtime,logflare,vector,supavisor >/dev/null   # the mail catcher stays: a real invitation sends an email
 eval "$($SB status -o env 2>/dev/null | grep -E '^(DB_URL|API_URL|PUBLISHABLE_KEY|SECRET_KEY)=')"
 export API_URL PUBLISHABLE_KEY SECRET_KEY
 DB="$DB_URL"
@@ -255,8 +255,9 @@ assert sum(1 for r in rows if (r.get('new') or {}).get('name')=='fixed-duplicate
 expect "sign-up is captured from auth.users, with the allowed columns only" "
 u=[r for r in rows if r['schema']=='auth' and r['table']=='users' and r['op']=='INSERT' and r['resource_id']=='$USER_ID']
 assert u, 'no sign-up row'
-assert set(u[0]['new']) <= {'id','email','phone','name','created_at','invited_at','email_confirmed_at','phone_confirmed_at','last_sign_in_at','banned_until','deleted_at','is_anonymous'}, u[0]['new']
-assert u[0]['new']['name']=='Ana Test'"
+assert set(u[0]['new']) <= {'id','email','phone','name','created_at','invited_at','email_confirmed_at','phone_confirmed_at','last_sign_in_at','banned_until','deleted_at','is_anonymous','created_by'}, u[0]['new']
+assert u[0]['new']['name']=='Ana Test'
+assert u[0]['new']['created_by']=='person', u[0]['new']  # Auth's audit entry names the account itself (1.7.6)"
 expect "sign-in shows as last_sign_in_at changing" "
 assert any(r['table']=='users' and r['op']=='UPDATE' and (r['old'] or {}).get('last_sign_in_at')!=(r['new'] or {}).get('last_sign_in_at') for r in rows)"
 expect "a sign-in sends its new session: its id and user only" "
@@ -276,7 +277,7 @@ assert all(r['claims'].get('role')=='authenticated' and r['claims'].get('sub')==
 assert all(r.get('correlation_id')=='$CID' for r in f), [r.get('correlation_id') for r in f]"
 check "a faked Storage header outside Storage's own login changes nothing" test "$(q "select ezlogs.request_claims()->>'role' from (select set_config('request.jwt.claims', '{\"role\":\"service_role\"}', true), set_config('storage.operation', 'storage.object.delete_many', true), set_config('request.headers', '{\"authorization\":\"Bearer eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYXV0aGVudGljYXRlZCIsInN1YiI6ImZha2UifQ.x\"}', true)) s")" = "service_role"
 expect "every post names the install and the version" "
-assert all(p['version']=='1.7.5' and p['install_id'] and p['supabase_url']=='https://local-test.supabase.co' for p in posts)"
+assert all(p['version']=='1.7.6' and p['install_id'] and p['supabase_url']=='https://local-test.supabase.co' for p in posts)"
 check "the key travels only in the Authorization header" python3 -I -c "
 import json
 for l in open('$LOG'):
@@ -404,8 +405,28 @@ raw=json.dumps(rows)
 assert 'SECRETHASH' not in raw and 'tok-' not in raw and 'encrypted_password' not in raw and 'recovery_token' not in raw
 for r in rows:
     if r['table']=='users' and r['resource_id']=='$PW':
-        assert set(r['new'] or {}) <= {'id','email','phone','name','created_at','invited_at','email_confirmed_at','phone_confirmed_at','last_sign_in_at','recovery_sent_at','banned_until','deleted_at','is_anonymous','pw_changed'}, r"
+        assert set(r['new'] or {}) <= {'id','email','phone','name','created_at','invited_at','email_confirmed_at','phone_confirmed_at','last_sign_in_at','recovery_sent_at','banned_until','deleted_at','is_anonymous','pw_changed','created_by'}, r"
 q "delete from auth.users where id = '$PW'" >/dev/null
+
+echo "== 1.7.6: who made an account: the person, the app's server (Admin API), an invitation, or not known"
+ACCOUNTS="$(node flows.mjs accounts)"; echo "     $ACCOUNTS"
+wait_until "[ \"\$(outbox)\" = 0 ]" 30
+expect "each new account says who made it, from Auth's audit entry in its transaction" "
+a=json.loads(sys.argv[1])
+assert all(v=='ok' for k,v in a.items() if not k.endswith('Id')), a
+def made(uid): return [r['new'].get('created_by') for r in rows if r['table']=='users' and r['resource_id']==uid and r['op']=='INSERT']
+assert made(a['adminId'])==['app'], made(a['adminId'])            # auth.admin.createUser
+assert made(a['confirmedId'])==['app'], made(a['confirmedId'])    # the same, confirmed at once
+assert made(a['inviteId'])==['invite'], made(a['inviteId'])       # auth.admin.inviteUserByEmail
+assert made(a['linkId'])==['unknown'], made(a['linkId'])          # generateLink: Auth writes no entry
+# A later change of the account in the same transaction says the same (the confirmation is the app's).
+later=[r['new'].get('created_by') for r in rows if r['table']=='users' and r['resource_id']==a['confirmedId'] and r['op']=='UPDATE' and (r['new'] or {}).get('email_confirmed_at')]
+assert later==['app'], later
+# A sign-in later, in its own transaction, carries nothing about it.
+assert all('created_by' not in (r['new'] or {}) for r in rows if r['table']=='users' and r['op']=='UPDATE' and (r['old'] or {}).get('last_sign_in_at')!=(r['new'] or {}).get('last_sign_in_at') and r['resource_id']=='$USER_ID')" "$ACCOUNTS"
+expect "an account inserted by SQL is not known to be anyone's sign-up" "
+assert [r['new'].get('created_by') for r in rows if r['table']=='users' and r['resource_id']=='$PW' and r['op']=='INSERT']==['unknown']"
+check "the audit trigger runs only for a new account: no function call on other entries" test "$(q "select pg_get_triggerdef(oid) like '%WHEN%new_account%' from pg_trigger where tgname = 'ezlogs_capture' and tgrelid = 'auth.audit_log_entries'::regclass")" = t
 
 echo "== 1.5.0: what an update carries, and what is never read"
 q "create table public.docs15 (id bigserial primary key, title text, status text, body text, blob bytea, seen_at timestamptz, settings jsonb);
@@ -972,6 +993,22 @@ SIGNUP="$(node flows.mjs signup-only)"
 check "a sign-up succeeds with the outbox broken" python3 -I -c "import json,sys; assert json.loads(sys.argv[1])['signUp']=='ok', sys.argv[1]" "$SIGNUP"
 check "a write captured row by row succeeds with the outbox broken" q "insert into public.pairs15 values (900, 900, 'outbox-broken')"
 q "alter table ezlogs.outbox_gone rename to outbox" >/dev/null
+# 1.7.6: noting who made an account never fails Auth's audit entry, and with it the sign-up or invitation.
+q "create function public.fail_outbox_update() returns trigger language plpgsql as \$\$ begin raise exception 'outbox broken on purpose'; end \$\$;
+   create trigger fail_outbox_update before update on ezlogs.outbox for each row execute function public.fail_outbox_update();" >/dev/null
+MADE="$(node flows.mjs admin-only)"
+check "an account the Admin API creates is still created when noting who made it fails" python3 -I -c "import json,sys; assert json.loads(sys.argv[1])['created']=='ok', sys.argv[1]" "$MADE"
+MADE_ID="$(python3 -c "import json,sys;print(json.loads(sys.argv[1])['userId'])" "$MADE")"
+check "and Auth's audit entry for it is there" test "$(q "select count(*) from auth.audit_log_entries where payload->'traits'->>'user_id' = '$MADE_ID'")" = 1
+q "drop trigger fail_outbox_update on ezlogs.outbox; drop function public.fail_outbox_update()" >/dev/null
+check "a garbage setting never fails an audit entry or an account insert" q "begin;
+  select set_config('ezlogs.new_account', 'not-a-number 00000000-0000-0000-0000-0000000000f9 unknown', true);
+  insert into auth.audit_log_entries (id, payload) values (gen_random_uuid(), '{\"action\": \"user_signedup\", \"actor_id\": \"00000000-0000-0000-0000-0000000000f9\"}');
+  select set_config('ezlogs.new_account', 'x y z w unknown', true);
+  insert into auth.audit_log_entries (id, payload) values (gen_random_uuid(), '{\"action\": \"user_invited\", \"traits\": {\"user_id\": \"y\"}}');
+  insert into auth.users (id, aud, role, email) values ('00000000-0000-0000-0000-0000000000f9', 'authenticated', 'authenticated', 'garbage@example.com');
+  commit;"
+q "delete from auth.users where id = '00000000-0000-0000-0000-0000000000f9'" >/dev/null
 # 1.6.3: the outbox held by someone else (a VACUUM FULL, an upgrade) under the app's lock_timeout.
 psql "$DB" -X -q -c "begin; lock table ezlogs.outbox in access exclusive mode; select pg_sleep(3); commit;" >/dev/null 2>&1 &
 HOLDER=$!; sleep 1
@@ -1339,8 +1376,8 @@ wait_until "[ \"\$(outbox)\" = 0 ]" 30
 check "connecting again sends what waited" test "$(q "select (connected_at is not null)::text || ':' || (select count(*) from ezlogs.key_watch) from ezlogs.state"):$(outbox)" = "true:0:0"
 
 echo "== status and uninstall"
-check "connect says which version is running" bash -c "psql '$DB' -X -At -c \"select ezlogs.connect('$KEY')\" | grep -q '^Connected (EZLogs 1.7.5)\. Now recording changes to [0-9][0-9]* tables\?, '"
-check "status reports the connection" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='1.7.5' and s['waiting_rows']==0 and s['dropped_total']>=1, s" "$(q 'select ezlogs.status()')"
+check "connect says which version is running" bash -c "psql '$DB' -X -At -c \"select ezlogs.connect('$KEY')\" | grep -q '^Connected (EZLogs 1.7.6)\. Now recording changes to [0-9][0-9]* tables\?, '"
+check "status reports the connection" python3 -I -c "import json,sys; s=json.loads(sys.argv[1]); assert s['connected'] and s['version']=='1.7.6' and s['waiting_rows']==0 and s['dropped_total']>=1, s" "$(q 'select ezlogs.status()')"
 check "the table created before connect is tracked since" test "$(tracked public.pre_connect)" = 1
 echo "== 1.5.5: Security Advisor, credential names, a busy table"
 check "every ezlogs function pins its search_path (Advisor lint function_search_path_mutable)" test "$(q "select count(*) from pg_proc where pronamespace = 'ezlogs'::regnamespace and not exists (select 1 from unnest(coalesce(proconfig, '{}')) c where c like 'search_path=%')")" = 0
